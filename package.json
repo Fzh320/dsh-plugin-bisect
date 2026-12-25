@@ -1,0 +1,34 @@
+{
+  "name": "dsh-plugin-bisect",
+  "version": "0.3.1",
+  "description": "Disable only the broken plugin when a DSH update crashes startup — keeps healthy plugins and cordis.patch.yml intact, rescues .bak-* backups, and supports one-command restore.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "dsh-plugin-bisect": "./bin/dsh-plugin-bisect.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./plugin": "./src/plugin.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/bisect.test.mjs"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "bisect",
+    "crash-recovery",
+    "cordis",
+    "zero-dependency"
+  ]
+}
