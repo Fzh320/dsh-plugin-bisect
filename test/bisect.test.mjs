@@ -624,7 +624,9 @@ test('startRecoveryUiServer enforces CSRF token, serves CSP-protected dialog, is
     assert.match(pageRes.headers.get('content-type') || '', /text\/html/);
     assert.match(pageRes.headers.get('content-security-policy') || '', /default-src 'none'/);
     const html = await pageRes.text();
-    assert.match(html, /检测到 DSH 启动异常/);
+    assert.match(html, /应用无法启动或已意外停止/);
+    assert.match(html, /复制诊断报告/);
+    assert.match(html, /btnRestore/);
 
     // 2. Rejects POST without CSRF token
     const unauthRes = await fetch(`${ui.url}api/auto-bisect`, { method: 'POST' });
@@ -673,7 +675,7 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
   // 1. cordis.patch.yml points to dsh-plugin-bisect/plugin matching package.json exports
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.3.3');
+  assert.equal(pkgJson.version, '0.3.5');
   assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-bisect",
-  "version": "0.3.3",
+  "version": "0.3.5",
   "description": "Disable only the broken plugin when a DSH update crashes startup — keeps healthy plugins and cordis.patch.yml intact, rescues .bak-* backups, and supports one-command restore.",
   "type": "module",
   "license": "MIT",

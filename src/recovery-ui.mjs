@@ -40,7 +40,7 @@ export function openLocalUrl(url) {
 }
 
 /**
- * Renders a self-contained, zero-dependency local crash-recovery dialog page.
+ * Renders a clean, self-contained, zero-dependency local crash-recovery dialog.
  * Safe to open directly in any browser without external assets or CDN calls.
  */
 export function renderRecoveryDialogHtml({
@@ -50,7 +50,7 @@ export function renderRecoveryDialogHtml({
   previewMode = false,
 } = {}) {
   const isEn = lang === 'en';
-  const title = isEn ? 'DSH Crash Recovery · dsh-plugin-bisect' : 'DSH 启动异常恢复 · dsh-plugin-bisect';
+  const title = isEn ? 'DeepSeek Harness · Crash Recovery' : 'DeepSeek Harness · 自动防崩恢复';
   const bootstrap = safeJsonForScript({ token, lang, previewMode, initialState });
 
   return `<!doctype html>
@@ -62,21 +62,19 @@ export function renderRecoveryDialogHtml({
   <style>
     :root {
       color-scheme: light;
-      --bg: #f8fafc;
+      --canvas: #f8fafc;
       --surface: #ffffff;
+      --subtle: #f8fafc;
       --border: #e2e8f0;
-      --text: #0f172a;
-      --muted: #475569;
-      --subtle: #64748b;
-      --accent: #0f172a;
-      --ok: #047857;
-      --ok-bg: #ecfdf5;
-      --err: #be123c;
-      --err-bg: #fff1f2;
-      --warn: #b45309;
-      --warn-bg: #fffbeb;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --divider: #f1f5f9;
+      --ink: #0f172a;
+      --ink-secondary: #475569;
+      --ink-muted: #64748b;
+      --crimson: #dc2626;
+      --emerald: #059669;
+      --amber: #d97706;
+      --mono: "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
+      --sans: "Plus Jakarta Sans", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
     }
     * { box-sizing: border-box; }
     body {
@@ -85,76 +83,153 @@ export function renderRecoveryDialogHtml({
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 20px;
-      background: var(--bg);
-      color: var(--text);
+      padding: 24px;
+      background: var(--canvas);
+      color: var(--ink);
       font-family: var(--sans);
       -webkit-font-smoothing: antialiased;
     }
     .dialog {
       width: 100%;
-      max-width: 560px;
+      max-width: 580px;
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 14px;
+      border-radius: 12px;
+      box-shadow: 0 18px 42px -12px rgba(15, 23, 42, 0.12);
       overflow: hidden;
     }
-    .topbar {
+    .titlebar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 12px 18px;
-      border-bottom: 1px solid var(--border);
+      height: 44px;
+      padding: 0 12px 0 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--divider);
       font-size: 13px;
+      user-select: none;
     }
-    .brand { font-weight: 600; color: var(--text); letter-spacing: -0.01em; }
-    .meta { font-family: var(--mono); font-size: 12px; color: var(--subtle); }
-    .body { padding: 20px 18px 18px; }
-    h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.015em; }
-    .desc { margin: 6px 0 0; font-size: 13.5px; line-height: 1.55; color: var(--muted); }
-    .notice {
-      margin-top: 14px;
-      padding: 10px 12px;
-      border: 1px solid #fde68a;
-      background: var(--warn-bg);
-      border-radius: 8px;
-      font-size: 12.5px;
-      line-height: 1.5;
-      color: #78350f;
+    .title-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
     }
-    .logbox {
-      margin-top: 14px;
-      padding: 11px 12px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      border-radius: 8px;
+    .title-text {
+      color: var(--ink);
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .title-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .meta-tag {
       font-family: var(--mono);
       font-size: 11.5px;
-      line-height: 1.55;
+      color: var(--ink-muted);
+    }
+    .win-close {
+      appearance: none;
+      border: none;
+      background: transparent;
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      font-size: 13px;
+      line-height: 1;
+      color: var(--ink-muted);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background-color 0.12s ease, color 0.12s ease;
+    }
+    .win-close:hover {
+      background: #f1f5f9;
+      color: var(--ink);
+    }
+    .body {
+      padding: 22px 24px 20px;
+      background: var(--surface);
+    }
+    .content-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 14px;
+    }
+    .status-icon {
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+    .content-main {
+      min-width: 0;
+      flex: 1;
+    }
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      line-height: 1.35;
+      color: var(--ink);
+    }
+    .subhint {
+      margin: 6px 0 0;
+      font-size: 13.5px;
+      line-height: 1.6;
+      color: var(--ink-secondary);
+    }
+    .error-block {
+      margin: 14px 0 0;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--subtle);
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.6;
       color: #334155;
       white-space: pre-wrap;
       word-break: break-word;
-      max-height: 140px;
+      max-height: 148px;
       overflow: auto;
+    }
+    .notice {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border: 1px solid #fde68a;
+      border-radius: 8px;
+      background: #fffbeb;
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: #92400e;
     }
     .metrics {
       margin-top: 14px;
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 8px;
+      gap: 12px;
       padding: 12px 0;
-      border-top: 1px solid #f1f5f9;
-      border-bottom: 1px solid #f1f5f9;
+      border-top: 1px solid var(--divider);
+      border-bottom: 1px solid var(--divider);
       font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
     }
-    .metric-label { font-family: var(--sans); font-size: 11.5px; color: var(--subtle); }
-    .metric-value { margin-top: 3px; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .metric-err { color: var(--err); }
-    .metric-ok { color: var(--ok); }
+    .metric-label { font-family: var(--sans); font-size: 11.5px; color: var(--ink-muted); }
+    .metric-value { margin-top: 3px; font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .metric-err { color: var(--crimson); }
+    .metric-ok { color: var(--emerald); }
     .steps {
       margin-top: 14px;
       border: 1px solid var(--border);
       border-radius: 8px;
+      background: var(--subtle);
       overflow: hidden;
     }
     .step-row {
@@ -164,69 +239,97 @@ export function renderRecoveryDialogHtml({
       padding: 8px 12px;
       font-family: var(--mono);
       font-size: 12px;
-      border-top: 1px solid #f1f5f9;
+      border-top: 1px solid var(--divider);
+      color: #334155;
     }
     .step-row:first-child { border-top: none; }
-    .ok-text { color: var(--ok); font-weight: 600; }
-    .err-text { color: var(--err); font-weight: 600; }
-    .actions {
-      margin-top: 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .actions-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-    }
-    button {
-      appearance: none;
-      cursor: pointer;
-      border-radius: 8px;
-      padding: 10px 14px;
-      font-family: var(--sans);
-      font-size: 13.5px;
-      font-weight: 500;
+    .ok-text { color: var(--emerald); font-weight: 600; }
+    .err-text { color: var(--crimson); font-weight: 600; }
+    .diffbox {
+      margin: 14px 0 0;
+      padding: 11px 14px;
       border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      transition: background-color 0.12s ease;
+      border-radius: 8px;
+      background: var(--subtle);
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.55;
+      color: #334155;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 156px;
+      overflow: auto;
     }
-    button:hover { background: #f8fafc; }
-    button:disabled { opacity: 0.55; cursor: not-allowed; }
-    button.primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #ffffff;
-    }
-    button.primary:hover { background: #1e293b; }
     .diff-line-add {
-      background: var(--err-bg);
-      color: var(--err);
+      background: #fef2f2;
+      color: var(--crimson);
       font-weight: 600;
       display: block;
-      margin: 0 -12px;
-      padding: 0 12px;
+      margin: 0 -14px;
+      padding: 0 14px;
     }
-    .footer {
+    .footer-bar {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      padding: 10px 18px;
-      border-top: 1px solid var(--border);
-      background: #fafafa;
-      font-size: 12px;
-      color: var(--subtle);
+      gap: 8px;
+      padding: 13px 20px;
+      background: var(--subtle);
+      border-top: 1px solid var(--divider);
     }
-    .link-btn {
-      border: none;
+    .footer-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn {
+      appearance: none;
+      cursor: pointer;
+      padding: 7px 14px;
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1.35;
+      border-radius: 8px;
+      white-space: nowrap;
+      transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--ink);
+      color: #ffffff;
+      border: 1px solid var(--ink);
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: #1e293b;
+      border-color: #1e293b;
+    }
+    .btn-secondary {
+      background: #ffffff;
+      color: #334155;
+      border: 1px solid var(--border);
+    }
+    .btn-secondary:hover:not(:disabled) {
+      background: #f1f5f9;
+      color: var(--ink);
+      border-color: #cbd5e1;
+    }
+    .btn-ghost {
       background: transparent;
-      padding: 2px 6px;
-      font-size: 12px;
-      color: var(--muted);
+      color: var(--ink-muted);
+      border: 1px solid transparent;
+      padding: 7px 10px;
     }
-    .link-btn:hover { color: var(--text); background: transparent; }
+    .btn-ghost:hover:not(:disabled) {
+      background: #e2e8f0;
+      color: var(--ink);
+    }
+    .btn:focus-visible {
+      outline: 2px solid #0f172a;
+      outline-offset: 2px;
+    }
   </style>
 </head>
 <body>
@@ -236,62 +339,60 @@ export function renderRecoveryDialogHtml({
     let state = BOOT.initialState || {};
     const lang = BOOT.lang === 'en' ? 'en' : 'zh';
     const zh = {
-      brand: 'dsh-plugin-bisect · 本地恢复弹窗',
-      previewTag: '预览模式',
-      promptTitle: '检测到 DSH 启动异常',
-      promptDesc: '启动外壳已在进程外部拦截故障，尚未修改你的真实配置。建议直接运行全自动隔离二分。',
-      bakTitle: '发现可救回的官方备份：',
-      btnAuto: '全自动二分并禁用问题插件',
-      btnRestore: '从最近备份恢复',
-      btnClose: '暂不处理并退出',
-      runningTitle: '正在隔离临时目录执行全自动二分…',
-      runningDesc: '自动检查退出码、超时、致命日志与健康探针，无需人工盯屏。',
+      winTitle: 'DeepSeek Harness · 自动防崩恢复',
+      metaTag: BOOT.previewMode ? '127.0.0.1 · 预览' : '127.0.0.1 · 本地守护',
+      promptTitle: '应用无法启动或已意外停止',
+      promptHint: '外部守护已拦截本次崩溃，原配置尚未修改。自动二分会先创建备份，并仅禁用引起崩溃的插件，保留其余插件与偏好设置。',
+      bakTitle: '已自动定位官方备份：',
+      btnExit: '退出',
+      btnRelaunch: '重启 DSH',
+      btnAuto: '全自动二分并仅禁用问题插件',
+      btnRestore: '从备份恢复',
+      btnReport: '复制诊断报告',
+      btnCopied: '已复制报告',
+      runningTitle: '正在隔离目录中排查问题插件…',
+      runningHint: '全自动检查退出码、超时、致命日志与健康探针，请稍候。',
       doneTitle: '已定位并仅禁用 1 个问题插件',
-      doneDesc: '原配置已自动备份，其余健康插件与偏好设置均原样保留。',
+      doneHint: '已创建时间戳备份，其余健康插件与偏好设置均原样保留。',
       mCulprit: '定位插件',
       mPreserved: '保留插件',
       mSteps: '二分步数',
-      btnRelaunch: '重新启动 DSH',
-      btnCopy: '复制脱敏报告',
-      btnCopied: '已复制报告',
-      restoredTitle: '已从备份恢复配置',
-      restoredDesc: '原配置文件已还原为最近一次备份。',
-      unresolvedTitle: '自动检测未能隔离单一插件',
-      unresolvedDesc: '你的原配置未被修改。仅在这种兜底情况下可尝试人工二分查验。',
-      footerNote: '仅监听 127.0.0.1 · 零第三方依赖',
+      restoredTitle: '已从最近备份恢复配置文件',
+      restoredHint: 'cordis.patch.yml 已还原为最近一份 .bak 备份。',
+      unresolvedTitle: '自动检测未能隔离单一问题插件',
+      unresolvedHint: '原配置未被修改，可从最近备份恢复或改用人工查验。',
+      cancelledTitle: '已退出，未做任何修改',
+      cancelledHint: '你可以关闭此窗口。',
       exitOk: '通过',
       exitFail: '异常',
-      cancelledTitle: '已退出，未做任何修改',
-      cancelledDesc: '你可以关闭此窗口。',
     };
     const en = {
-      brand: 'dsh-plugin-bisect · Local Recovery',
-      previewTag: 'Preview',
-      promptTitle: 'DSH startup failure detected',
-      promptDesc: 'The external guard intercepted the failure before modifying your profile. Run autonomous isolated bisect below.',
-      bakTitle: 'Rescue backup found: ',
+      winTitle: 'DeepSeek Harness · Crash Recovery',
+      metaTag: BOOT.previewMode ? '127.0.0.1 · preview' : '127.0.0.1 · local guard',
+      promptTitle: 'Application failed to start or stopped unexpectedly',
+      promptHint: 'The external guard intercepted the crash before changing your profile. Auto-bisect backs up your config and disables only the failing plugin.',
+      bakTitle: 'Rescue backup detected: ',
+      btnExit: 'Exit',
+      btnRelaunch: 'Restart DSH',
       btnAuto: 'Auto-bisect & disable faulty plugin',
-      btnRestore: 'Restore latest backup',
-      btnClose: 'Exit without changes',
-      runningTitle: 'Running autonomous bisect in temp directory…',
-      runningDesc: 'Checking exit code, timeout, fatal logs, and health probe automatically.',
-      doneTitle: 'Isolated & disabled only 1 faulty plugin',
-      doneDesc: 'A backup was saved and all healthy plugins and overrides remain intact.',
+      btnRestore: 'Restore backup',
+      btnReport: 'Copy diagnostic report',
+      btnCopied: 'Report copied',
+      runningTitle: 'Isolating faulty plugin in temporary directory…',
+      runningHint: 'Checking exit code, timeout, fatal logs, and health probe automatically.',
+      doneTitle: 'Isolated and disabled only 1 faulty plugin',
+      doneHint: 'A timestamped backup was saved and all healthy plugins and settings remain intact.',
       mCulprit: 'Culprit',
       mPreserved: 'Preserved',
       mSteps: 'Steps',
-      btnRelaunch: 'Relaunch DSH',
-      btnCopy: 'Copy redacted report',
-      btnCopied: 'Copied',
-      restoredTitle: 'Profile restored from backup',
-      restoredDesc: 'Your configuration was reverted to the latest backup file.',
-      unresolvedTitle: 'Could not isolate a single culprit',
-      unresolvedDesc: 'Original profile left untouched. Use manual bisect only as a backup fallback.',
-      footerNote: '127.0.0.1 loopback only · Zero dependencies',
+      restoredTitle: 'Profile restored from latest backup',
+      restoredHint: 'cordis.patch.yml was reverted to the latest backup file.',
+      unresolvedTitle: 'Could not isolate a single culprit automatically',
+      unresolvedHint: 'Original profile left untouched. Restore a backup or try manual bisect.',
+      cancelledTitle: 'Exited with no changes',
+      cancelledHint: 'You can close this window.',
       exitOk: 'OK',
       exitFail: 'FAIL',
-      cancelledTitle: 'Closed with no changes',
-      cancelledDesc: 'You can close this window.',
     };
     const t = lang === 'en' ? en : zh;
     let copied = false;
@@ -303,6 +404,46 @@ export function renderRecoveryDialogHtml({
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
+    }
+
+    function iconSmallStatus(kind) {
+      if (kind === 'ok') {
+        return '<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">' +
+          '<circle cx="8" cy="8" r="7" fill="#059669"/>' +
+          '<path d="M5 8.2L7 10.2L11 6" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>' +
+          '</svg>';
+      }
+      if (kind === 'warn') {
+        return '<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">' +
+          '<circle cx="8" cy="8" r="7" fill="#d97706"/>' +
+          '<rect x="7.2" y="4" width="1.6" height="5" rx="0.8" fill="#ffffff"/>' +
+          '<circle cx="8" cy="11" r="0.9" fill="#ffffff"/>' +
+          '</svg>';
+      }
+      return '<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">' +
+        '<circle cx="8" cy="8" r="7" fill="#dc2626"/>' +
+        '<path d="M5.5 5.5L10.5 10.5M10.5 5.5L5.5 10.5" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round"/>' +
+        '</svg>';
+    }
+
+    function iconLargeStatus(kind) {
+      if (kind === 'ok') {
+        return '<svg class="status-icon" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">' +
+          '<circle cx="16" cy="16" r="15" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>' +
+          '<path d="M10.2 16.4L14.2 20.4L21.8 12.2" fill="none" stroke="#059669" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>' +
+          '</svg>';
+      }
+      if (kind === 'warn') {
+        return '<svg class="status-icon" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">' +
+          '<circle cx="16" cy="16" r="15" fill="#fffbeb" stroke="#fde68a" stroke-width="1"/>' +
+          '<rect x="14.7" y="9" width="2.6" height="9" rx="1.3" fill="#d97706"/>' +
+          '<circle cx="16" cy="21.8" r="1.5" fill="#d97706"/>' +
+          '</svg>';
+      }
+      return '<svg class="status-icon" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">' +
+        '<circle cx="16" cy="16" r="15" fill="#fef2f2" stroke="#fecaca" stroke-width="1"/>' +
+        '<path d="M11.2 11.2L20.8 20.8M20.8 11.2L11.2 20.8" stroke="#dc2626" stroke-width="2.2" stroke-linecap="round"/>' +
+        '</svg>';
     }
 
     async function post(path) {
@@ -352,77 +493,115 @@ export function renderRecoveryDialogHtml({
         }
         return '<span style="display:block">' + esc(line) + '</span>';
       }).join('');
-      return '<pre class="logbox">' + lines + '</pre>';
+      return '<pre class="diffbox">' + lines + '</pre>';
+    }
+
+    function buildClipboardReport() {
+      if (state.report) return state.report;
+      const safeExcerpt = String(state.errorExcerpt || '')
+        .replace(/[A-Za-z]:\\\\Users\\\\[^\\\\\\s'"]+/g, '<HOME>')
+        .replace(/\\/Users\\/[^/\\s'"]+/g, '<HOME>')
+        .replace(/\\/home\\/[^/\\s'"]+/g, '<HOME>')
+        .replace(/\\b(sk-[A-Za-z0-9_-]{8,})\\b/g, '<REDACTED_KEY>');
+      return '### DSH Crash Diagnostic Report (dsh-plugin-bisect)\\n\\n' +
+        '- Source: ' + (state.sourceLabel || 'cordis.patch.yml') + '\\n\\n' +
+        '\`\`\`text\\n' + safeExcerpt + '\\n\`\`\`';
     }
 
     function render() {
       const el = document.getElementById('app');
       const phase = state.phase || 'prompt';
-      let content = '';
+      let iconKind = 'error';
+      let bodyHtml = '';
+      let footerLeft = '';
+      let footerRight = '';
 
       if (phase === 'prompt') {
-        content =
+        iconKind = 'error';
+        bodyHtml =
           '<h1>' + esc(t.promptTitle) + '</h1>' +
-          '<p class="desc">' + esc(t.promptDesc) + '</p>' +
+          '<p class="subhint">' + esc(t.promptHint) + '</p>' +
           (state.usedBackup ? '<div class="notice">' + esc(t.bakTitle) + '<code>' + esc(state.sourceLabel) + '</code></div>' : '') +
-          (state.errorExcerpt ? '<pre class="logbox">' + esc(state.errorExcerpt) + '</pre>' : '') +
-          '<div class="actions">' +
-            '<button class="primary" id="btnAuto">' + esc(t.btnAuto) + '</button>' +
-            '<div class="actions-row">' +
-              '<button style="flex:1" id="btnRestore">' + esc(t.btnRestore) + '</button>' +
-              '<button style="flex:1" id="btnClose">' + esc(t.btnClose) + '</button>' +
-            '</div>' +
-          '</div>';
+          (state.errorExcerpt ? '<div class="error-block">' + esc(state.errorExcerpt) + '</div>' : '');
+        footerLeft =
+          '<button class="btn btn-ghost" id="btnClose">' + esc(t.btnExit) + '</button>' +
+          '<button class="btn btn-secondary" id="btnCopy">' + esc(copied ? t.btnCopied : t.btnReport) + '</button>';
+        footerRight =
+          '<button class="btn btn-secondary" id="btnRestore">' + esc(t.btnRestore) + '</button>' +
+          '<button class="btn btn-primary" id="btnAuto">' + esc(t.btnAuto) + '</button>';
       } else if (phase === 'running') {
-        content =
+        iconKind = 'warn';
+        bodyHtml =
           '<h1>' + esc(t.runningTitle) + '</h1>' +
-          '<p class="desc">' + esc(t.runningDesc) + '</p>' +
+          '<p class="subhint">' + esc(t.runningHint) + '</p>' +
           renderSteps(state.steps);
+        footerRight =
+          '<button class="btn btn-primary" disabled>' + esc(t.runningTitle) + '</button>';
       } else if (phase === 'resolved') {
-        content =
+        iconKind = 'ok';
+        bodyHtml =
           '<h1>' + esc(t.doneTitle) + '</h1>' +
-          '<p class="desc">' + esc(t.doneDesc) + '</p>' +
+          '<p class="subhint">' + esc(t.doneHint) + '</p>' +
           '<div class="metrics">' +
             '<div><div class="metric-label">' + esc(t.mCulprit) + '</div><div class="metric-value metric-err">' + esc(state.culprit || '-') + '</div></div>' +
             '<div><div class="metric-label">' + esc(t.mPreserved) + '</div><div class="metric-value metric-ok">' + esc(state.preservedCount) + '/' + esc(state.totalPlugins) + '</div></div>' +
             '<div><div class="metric-label">' + esc(t.mSteps) + '</div><div class="metric-value">' + esc((state.steps || []).length) + '</div></div>' +
           '</div>' +
-          renderDiff(state.diffPreview) +
-          '<div class="actions-row" style="margin-top:16px">' +
-            '<button class="primary" style="flex:1" id="btnRelaunch">' + esc(t.btnRelaunch) + '</button>' +
-            '<button id="btnCopy">' + esc(copied ? t.btnCopied : t.btnCopy) + '</button>' +
-          '</div>';
+          renderDiff(state.diffPreview);
+        footerLeft =
+          '<button class="btn btn-ghost" id="btnClose">' + esc(t.btnExit) + '</button>';
+        footerRight =
+          '<button class="btn btn-secondary" id="btnCopy">' + esc(copied ? t.btnCopied : t.btnReport) + '</button>' +
+          '<button class="btn btn-primary" id="btnRelaunch">' + esc(t.btnRelaunch) + '</button>';
       } else if (phase === 'restored') {
-        content =
+        iconKind = 'ok';
+        bodyHtml =
           '<h1>' + esc(t.restoredTitle) + '</h1>' +
-          '<p class="desc">' + esc(t.restoredDesc) + '</p>' +
-          (state.backupPath ? '<pre class="logbox">' + esc(state.backupPath) + '</pre>' : '') +
-          '<div class="actions-row" style="margin-top:16px">' +
-            '<button class="primary" id="btnRelaunch">' + esc(t.btnRelaunch) + '</button>' +
-            '<button id="btnClose">' + esc(t.btnClose) + '</button>' +
-          '</div>';
+          '<p class="subhint">' + esc(t.restoredHint) + '</p>' +
+          (state.backupPath ? '<pre class="diffbox">' + esc(state.backupPath) + '</pre>' : '');
+        footerLeft =
+          '<button class="btn btn-ghost" id="btnClose">' + esc(t.btnExit) + '</button>';
+        footerRight =
+          '<button class="btn btn-primary" id="btnRelaunch">' + esc(t.btnRelaunch) + '</button>';
       } else if (phase === 'cancelled') {
-        content = '<h1>' + esc(t.cancelledTitle) + '</h1><p class="desc">' + esc(t.cancelledDesc) + '</p>';
+        iconKind = 'warn';
+        bodyHtml = '<h1>' + esc(t.cancelledTitle) + '</h1><p class="subhint">' + esc(t.cancelledHint) + '</p>';
       } else {
-        content =
+        iconKind = 'error';
+        bodyHtml =
           '<h1>' + esc(t.unresolvedTitle) + '</h1>' +
-          '<p class="desc">' + esc(t.unresolvedDesc) + '</p>' +
-          renderSteps(state.steps) +
-          '<div class="actions-row" style="margin-top:16px">' +
-            '<button id="btnClose">' + esc(t.btnClose) + '</button>' +
-          '</div>';
+          '<p class="subhint">' + esc(t.unresolvedHint) + '</p>' +
+          renderSteps(state.steps);
+        footerLeft =
+          '<button class="btn btn-ghost" id="btnClose">' + esc(t.btnExit) + '</button>';
+        footerRight =
+          '<button class="btn btn-primary" id="btnRestore">' + esc(t.btnRestore) + '</button>';
       }
 
+      const hasFooter = Boolean(footerLeft || footerRight);
       el.innerHTML =
-        '<div class="topbar">' +
-          '<span class="brand">' + esc(t.brand) + '</span>' +
-          '<span class="meta">' + esc(BOOT.previewMode ? t.previewTag : (state.sourceLabel || 'cordis.patch.yml')) + '</span>' +
+        '<div class="titlebar">' +
+          '<div class="title-left">' +
+            iconSmallStatus(iconKind) +
+            '<span class="title-text">' + esc(t.winTitle) + '</span>' +
+          '</div>' +
+          '<div class="title-right">' +
+            '<span class="meta-tag">' + esc(t.metaTag) + '</span>' +
+            (phase !== 'running' && phase !== 'cancelled' ? '<button class="win-close" id="btnCloseTop" aria-label="Close">✕</button>' : '') +
+          '</div>' +
         '</div>' +
-        '<section class="body">' + content + '</section>' +
-        '<footer class="footer">' +
-          '<span>' + esc(t.footerNote) + '</span>' +
-          (phase === 'resolved' || phase === 'unresolved' ? '<button class="link-btn" id="btnCloseFoot">' + esc(t.btnClose) + '</button>' : '') +
-        '</footer>';
+        '<section class="body">' +
+          '<div class="content-row">' +
+            iconLargeStatus(iconKind) +
+            '<div class="content-main">' + bodyHtml + '</div>' +
+          '</div>' +
+        '</section>' +
+        (hasFooter
+          ? '<footer class="footer-bar">' +
+              '<div class="footer-group">' + footerLeft + '</div>' +
+              '<div class="footer-group">' + footerRight + '</div>' +
+            '</footer>'
+          : '');
 
       const bind = (id, fn) => { const b = document.getElementById(id); if (b) b.onclick = fn; };
       bind('btnAuto', async () => {
@@ -434,10 +613,10 @@ export function renderRecoveryDialogHtml({
       bind('btnRestore', () => post('/api/restore'));
       bind('btnRelaunch', () => post('/api/relaunch'));
       bind('btnClose', () => post('/api/close'));
-      bind('btnCloseFoot', () => post('/api/close'));
+      bind('btnCloseTop', () => post('/api/close'));
       bind('btnCopy', async () => {
         try {
-          await navigator.clipboard.writeText(state.report || '');
+          await navigator.clipboard.writeText(buildClipboardReport());
           copied = true;
           render();
           setTimeout(() => { copied = false; render(); }, 1500);

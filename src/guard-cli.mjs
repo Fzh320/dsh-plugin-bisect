@@ -1170,7 +1170,9 @@ export async function main(argv = process.argv.slice(2)) {
 
   if (opts.previewUi) {
     const sampleError =
-      "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@community/dsh-legacy-sidebar'\nTypeError: Cannot read properties of undefined (reading 'registerPanel')";
+      'dsh desktop host exited with 1: demo-crash-plugin: intentional crash for dsh-plugin-bisect demo\n' +
+      '诊断报告：\n' +
+      'E:\\dsh-clean\\electron-userdata\\logs\\crash-2026-12-25T20-09-28-286Z-host.log';
     const ui = await startRecoveryUiServer({
       lang: opts.lang,
       sourceLabel: 'cordis.patch.yml (preview)',
@@ -1180,27 +1182,22 @@ export async function main(argv = process.argv.slice(2)) {
       openBrowser: true,
       onAutoBisect: async ({ onStep }) => {
         const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-        onStep({ stepNumber: 1, maxSteps: 3, enabledCount: 4, disabledCount: 4, ok: false, reasons: ['runtime_error'] });
-        await delay(380);
-        onStep({ stepNumber: 2, maxSteps: 3, enabledCount: 2, disabledCount: 2, ok: true, reasons: [] });
-        await delay(380);
-        onStep({ stepNumber: 3, maxSteps: 3, enabledCount: 1, disabledCount: 1, ok: false, reasons: ['exit_code', 'runtime_error'] });
-        await delay(280);
+        onStep({ stepNumber: 1, maxSteps: 1, enabledCount: 7, disabledCount: 1, ok: true, reasons: [], fastPath: true });
+        await delay(320);
         return {
-          culprit: 'legacy-sidebar',
+          culprit: 'demo-crash-plugin',
           preservedCount: 7,
           totalPlugins: 8,
           diffPreview: [
-            '    - id: legacy-sidebar',
-            "      name: '@community/dsh-legacy-sidebar'",
+            '    - id: demo-crash-plugin',
+            "      name: 'demo-crash-plugin'",
             '+     disabled: true',
-            '    - id: diff-preview',
           ].join('\n'),
           report: buildIssueReport({
-            culprit: { id: 'legacy-sidebar', name: '@community/dsh-legacy-sidebar' },
+            culprit: { id: 'demo-crash-plugin', name: 'demo-crash-plugin' },
             totalPlugins: 8,
             preservedCount: 7,
-            history: [{}, {}, {}],
+            history: [{ step: 1 }],
             errorLog: sampleError,
             sourceLabel: 'cordis.patch.yml (preview)',
             lang: opts.lang,
