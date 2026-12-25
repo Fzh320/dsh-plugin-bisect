@@ -1,0 +1,295 @@
+import { spawn } from 'node:child_process';
+
+function quoteCmdToken(token) {
+  const s = String(token ?? '');
+  if (!s) return '""';
+  if (/[\s"&|<>^()]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+/**
+ * Safely normalizes spawn invocations across platforms.
+ * On Windows, Node.js refuses to spawn `.cmd`/`.bat` directly without a shell;
+ * wrapping via `cmd.exe /d /s /c` with verbatim arguments prevents EINVAL/DEP0190
+ * and preserves spaces inside paths and arguments.
+ */
+export function normalizeSpawnInvocation(
+  command,
+  args = [],
+  { platform = process.platform, shell = false, comSpec = process.env.ComSpec || 'cmd.exe' } = {},
+) {
+  const cmdStr = String(command ?? '');
+  if (shell) {
+    return { command: cmdStr, args, shell: true, windowsVerbatimArguments: false };
+  }
+  if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(cmdStr)) {
+    const line = [quoteCmdToken(cmdStr), ...args.map(quoteCmdToken)].join(' ');
+    return {
+      command: comSpec,
+      args: ['/d', '/s', '/c', `"${line}"`],
+      shell: false,
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { command: cmdStr, args, shell: false, windowsVerbatimArguments: false };
+}
+
+/**
+ * Fatal log signatures indicating a broken plugin or renderer even when the
+ * process exits with code 0 (soft/silent startup or UI failures).
+ */
+export const DEFAULT_FATAL_PATTERNS = [
+  { kind: 'missing_module', re: /\bERR_MODULE_NOT_FOUND\b/i },
+  { kind: 'missing_module', re: /Cannot find (?:package|module)\s+['"][^'"]+['"]/i },
+  { kind: 'runtime_error', re: /\b(?:SyntaxError|TypeError|ReferenceError)\s*:/ },
+  { kind: 'unhandled_error', re: /\b(?:UnhandledPromiseRejection|uncaughtException|FATAL ERROR)\b/i },
+  { kind: 'plugin_load_error', re: /Failed to load plugin\b/i },
+  { kind: 'plugin_load_error', re: /web boot:\s*\d+\s*entr(?:y|ies)\s+did not activate/i },
+  { kind: 'renderer_error', re: /\b(?:ChunkLoadError|Hydration failed|ErrorBoundary|Rendered empty root)\b/i },
+];
+
+/**
+ * Evaluates objective runtime signals to decide autonomously whether a probe
+ * succeeded or failed — no manual visual inspection required.
+ */
+export function inspectProbeResult({
+  code = 0,
+  signal = null,
+  timedOut = false,
+  stdout = '',
+  stderr = '',
+  healthChecked = false,
+  healthOk = true,
+  healthStatus = null,
+  healthError = '',
+  fatalPatterns = DEFAULT_FATAL_PATTERNS,
+} = {}) {
+  const reasons = [];
+
+  if (timedOut) {
+    reasons.push({
+      kind: 'timeout',
+      detail: 'Process exceeded startup/probe timeout without completing cleanly.',
+    });
+  }
+
+  if (signal && !healthChecked) {
+    reasons.push({
+      kind: 'signal',
+      detail: `Process terminated by signal ${signal}.`,
+    });
+  }
+
+  if (typeof code === 'number' && code !== 0 && !healthChecked) {
+    reasons.push({
+      kind: 'exit_code',
+      detail: `Process exited with non-zero code ${code}.`,
+    });
+  }
+
+  const combinedLogs = [stderr, stdout].filter(Boolean).join('\n');
+  if (combinedLogs) {
+    const matchedKinds = new Set();
+    for (const pattern of fatalPatterns) {
+      if (matchedKinds.has(pattern.kind)) continue;
+      const match = combinedLogs.match(pattern.re);
+      if (match) {
+        matchedKinds.add(pattern.kind);
+        reasons.push({
+          kind: pattern.kind,
+          detail: match[0].slice(0, 140),
+        });
+      }
+    }
+  }
+
+  if (healthChecked && !healthOk) {
+    reasons.push({
+      kind: 'health_check',
+      detail:
+        healthError ||
+        (healthStatus !== null
+          ? `Health endpoint returned HTTP ${healthStatus}.`
+          : 'Health endpoint did not respond with a healthy page.'),
+    });
+  }
+
+  return {
+    ok: reasons.length === 0,
+    reasons,
+    summary:
+      reasons.length === 0
+        ? 'All autonomous checks passed.'
+        : reasons.map((r) => `${r.kind}: ${r.detail}`).join(' | '),
+  };
+}
+
+/**
+ * Checks a local HTTP endpoint using built-in fetch (Node 18+, zero deps).
+ * Verifies 2xx status, non-empty HTML/body, and absence of fatal crash markers.
+ */
+export async function probeHealthUrl(url, { timeoutMs = 2000 } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    const body = await res.text();
+    const trimmed = body.trim();
+    if (!res.ok) {
+      return { ok: false, status: res.status, error: `HTTP ${res.status}` };
+    }
+    if (!trimmed) {
+      return { ok: false, status: res.status, error: 'Empty response body' };
+    }
+    const fatalMatch = trimmed.match(/\b(?:ChunkLoadError|FATAL ERROR|Cannot find module|Internal Server Error)\b/i);
+    if (fatalMatch) {
+      return { ok: false, status: res.status, error: `Fatal marker in response: ${fatalMatch[0]}` };
+    }
+    return { ok: true, status: res.status, error: '' };
+  } catch (error) {
+    return {
+      ok: false,
+      status: null,
+      error: error?.name === 'AbortError' ? 'Health probe timed out' : String(error?.message || error),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function stopChildProcess(child) {
+  try {
+    if (!child.killed && child.exitCode === null) {
+      child.kill('SIGTERM');
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+/**
+ * Executes a probe command autonomously with timeout, fatal log detection,
+ * and optional HTTP health probing for long-running server processes.
+ */
+export function runAutoProbeProcess({
+  command,
+  args = [],
+  env = {},
+  shell = false,
+  timeoutMs = 15000,
+  healthUrl = '',
+  healthIntervalMs = 250,
+  fatalPatterns = DEFAULT_FATAL_PATTERNS,
+} = {}) {
+  return new Promise((resolve) => {
+    const inv = normalizeSpawnInvocation(command, args, { shell });
+    const child = spawn(inv.command, inv.args, {
+      env: { ...process.env, ...env },
+      shell: inv.shell,
+      windowsVerbatimArguments: inv.windowsVerbatimArguments,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let pollTimer = null;
+    let timeoutTimer = null;
+
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      if (pollTimer) clearInterval(pollTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      const output = [stderr, stdout].filter(Boolean).join('\n').trim();
+      const verdict = inspectProbeResult({
+        ...payload,
+        stdout,
+        stderr,
+        fatalPatterns,
+      });
+      resolve({
+        ok: verdict.ok,
+        code: payload.code ?? 1,
+        signal: payload.signal ?? null,
+        timedOut: Boolean(payload.timedOut),
+        reasons: verdict.reasons,
+        summary: verdict.summary,
+        output,
+      });
+    };
+
+    child.stdout?.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+
+    child.on('error', (error) => {
+      finish({
+        code: 1,
+        signal: null,
+        timedOut: false,
+        stderr: stderr ? `${stderr}\n${error.message}` : error.message,
+      });
+    });
+
+    child.on('close', (code, signal) => {
+      if (healthUrl && !settled) {
+        probeHealthUrl(healthUrl, { timeoutMs: 1200 }).then((health) => {
+          finish({
+            code: code ?? 1,
+            signal,
+            timedOut: false,
+            healthChecked: true,
+            healthOk: health.ok && (code ?? 1) === 0,
+            healthStatus: health.status,
+            healthError: (code ?? 1) !== 0 ? `Exited with code ${code}` : health.error,
+          });
+        });
+        return;
+      }
+      finish({ code: code ?? 1, signal, timedOut: false });
+    });
+
+    if (healthUrl) {
+      let polling = false;
+      pollTimer = setInterval(async () => {
+        if (settled || polling) return;
+        polling = true;
+        try {
+          const health = await probeHealthUrl(healthUrl, { timeoutMs: 1000 });
+          if (health.ok && !settled) {
+            stopChildProcess(child);
+            finish({
+              code: 0,
+              signal: null,
+              timedOut: false,
+              healthChecked: true,
+              healthOk: true,
+              healthStatus: health.status,
+            });
+          }
+        } finally {
+          polling = false;
+        }
+      }, healthIntervalMs);
+    }
+
+    timeoutTimer = setTimeout(() => {
+      if (settled) return;
+      stopChildProcess(child);
+      finish({
+        code: 1,
+        signal: null,
+        timedOut: true,
+        healthChecked: Boolean(healthUrl),
+        healthOk: false,
+        healthError: healthUrl ? `Health check at ${healthUrl} did not pass within ${timeoutMs}ms` : '',
+      });
+    }, timeoutMs);
+  });
+}
