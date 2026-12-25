@@ -15,6 +15,7 @@ import {
   buildIssueReport,
   createBisectSession,
   createGuardLauncher,
+  extractErrorHints,
   inspectProbeResult,
   maxStepsFor,
   mergeProfilePlugins,
@@ -32,8 +33,10 @@ import {
 } from '../src/index.mjs';
 import { apply as applyBisectPlugin, name as pluginName } from '../src/plugin.mjs';
 import {
+  createIsolatedDshHome,
   discoverBundlePlugins,
   findLatestBackup,
+  readRecentHostCrashLog,
   restoreLatestBackup,
   runAutoBisect,
   runGuardMode,
@@ -353,6 +356,7 @@ test('buildGuardLauncherSpec generates valid win32, darwin, and linux standalone
   assert.ok(win.contents.includes(LAUNCHER_MARKER));
   assert.ok(win.contents.includes('\r\n'));
   assert.ok(win.contents.includes('--guard'));
+  assert.ok(win.contents.includes('--ui'));
 
   const mac = buildGuardLauncherSpec({
     platform: 'darwin',
@@ -362,12 +366,14 @@ test('buildGuardLauncherSpec generates valid win32, darwin, and linux standalone
     launchCmd: 'dsh web',
     nodeBin: '/usr/local/bin/node',
     cliPath: '/opt/dsh bisect/cli.mjs',
+    useUi: false,
     lang: 'en',
   });
   assert.equal(mac.fileName, 'DSH Guard.command');
   assert.equal(mac.executable, true);
   assert.ok(mac.contents.startsWith('#!/bin/sh\n'));
   assert.ok(mac.contents.includes("'/opt/dsh bisect/cli.mjs'"));
+  assert.ok(!mac.contents.includes("'--ui'"));
 
   const linux = buildGuardLauncherSpec({
     platform: 'linux',
@@ -667,7 +673,7 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
   // 1. cordis.patch.yml points to dsh-plugin-bisect/plugin matching package.json exports
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.3.1');
+  assert.equal(pkgJson.version, '0.3.3');
   assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
 
@@ -788,6 +794,130 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
     const merged = mergeProfilePlugins(parseCordisPatch(res.patchedYaml).entries, bundles);
     const boomEntry = merged.find((p) => p.id === 'bundle-boom');
     assert.equal(boomEntry?.disabled, true);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('v0.3.2 desktop host crash log triggers autonomous failure and 1-step fast-path isolation', async () => {
+  const realLog =
+    'dsh desktop host exited with 1: demo-crash-plugin: intentional crash for dsh-plugin-bisect demo\n' +
+    '诊断报告：\n' +
+    'E:\\dsh-clean\\electron-userdata\\logs\\crash-2026-12-25T20-09-28-286Z-host.log';
+
+  // Even if outer wrapper exited 0, the desktop host crash line is caught autonomously
+  const verdict = inspectProbeResult({ code: 0, stderr: realLog });
+  assert.equal(verdict.ok, false);
+  assert.ok(verdict.reasons.some((r) => r.kind === 'desktop_host_exit'));
+
+  // Zero exit code must NOT trigger desktop_host_exit false positive
+  const okVerdict = inspectProbeResult({ code: 0, stdout: 'dsh desktop host exited with 0' });
+  assert.equal(okVerdict.ok, true);
+
+  // Error hint parser extracts exact culprit ID
+  const hints = extractErrorHints(realLog);
+  assert.deepEqual(hints, [{ packageName: 'demo-crash-plugin', reason: 'desktop_host_exit' }]);
+
+  // runAutoBisect fast-paths directly to disabling only demo-crash-plugin in 1 step
+  const yaml = `- insert:\n    - id: core-web\n      name: '@deepseek-ai/dsh-web-app'\n    - id: healthy-a\n      name: 'dsh-healthy-a'\n    - id: healthy-b\n      name: 'dsh-healthy-b'\n    - id: demo-crash-plugin\n      name: 'demo-crash-plugin'\n`;
+  let probeCalls = 0;
+  const res = await runAutoBisect({
+    yaml,
+    errorLog: realLog,
+    runner: async ({ yaml: candidateYaml }) => {
+      probeCalls += 1;
+      const parsed = parseCordisPatch(candidateYaml);
+      const stillActive = parsed.activePlugins.some((p) => p.id === 'demo-crash-plugin');
+      return { ok: !stillActive };
+    },
+  });
+  assert.equal(probeCalls, 1);
+  assert.equal(res.outcome, 'found');
+  assert.equal(res.culprit?.id, 'demo-crash-plugin');
+  assert.equal(res.preservedCount, 3);
+  assert.equal(res.history[0]?.verdict, 'fast_path');
+});
+
+test('v0.3.3 fixes: initial tee captures exit-0 crash, crash-host.log fallback, node_modules symlink, and fast-path onStep', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v033-e2e-'));
+  const profileDir = path.join(tmpHome, 'profiles', 'web');
+  const nmPkgDir = path.join(profileDir, 'node_modules', 'demo-pkg');
+  const logsDir = path.join(tmpHome, 'electron-userdata', 'logs');
+  fs.mkdirSync(nmPkgDir, { recursive: true });
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.writeFileSync(path.join(nmPkgDir, 'index.js'), 'export const ok = true;\n', 'utf8');
+
+  const yaml = `- insert:\n    - id: core-web\n      name: '@deepseek-ai/dsh-web-app'\n    - id: healthy-a\n      name: 'dsh-healthy-a'\n    - id: demo-crash-plugin\n      name: 'demo-crash-plugin'\n`;
+  fs.writeFileSync(path.join(profileDir, 'cordis.patch.yml'), yaml, 'utf8');
+
+  // Fake DSH that logs a desktop host error and exits 0 (caught only via live tee capture!)
+  const fakeDsh = path.join(tmpHome, 'soft-host-dsh.mjs');
+  fs.writeFileSync(
+    fakeDsh,
+    `import fs from 'node:fs';
+import path from 'node:path';
+const patch = fs.readFileSync(path.join(process.env.DSH_HOME, 'profiles', 'web', 'cordis.patch.yml'), 'utf8');
+const disabled = /id:\\s*demo-crash-plugin[\\s\\S]*?disabled:\\s*true/.test(patch);
+if (!disabled) {
+  console.error('dsh desktop host exited with 1: demo-crash-plugin: boom');
+}
+process.exit(0);
+`,
+    'utf8',
+  );
+
+  try {
+    // 1. createIsolatedDshHome links node_modules instead of copying
+    const isolated = createIsolatedDshHome({ sourceDshHome: tmpHome, profile: 'web', yaml });
+    try {
+      const isoNm = path.join(isolated.tempHome, 'profiles', 'web', 'node_modules');
+      assert.equal(fs.lstatSync(isoNm).isSymbolicLink(), true);
+    } finally {
+      isolated.cleanup();
+    }
+
+    // 2. Real executeProcess tee capture catches initial soft exit-0 crash AND triggers 1-step fast-path with onStep
+    const guardOut = [];
+    const guardRes = await runGuardMode({
+      cmdArgs: [process.execPath, fakeDsh],
+      dshHome: tmpHome,
+      profile: 'web',
+      json: true,
+      nonInteractiveChoice: '1',
+      autoRelaunch: false,
+      io: {
+        write: (line) => guardOut.push(line),
+        prompt: async () => '1',
+        close: () => {},
+      },
+    });
+    assert.equal(guardRes.culprit, 'demo-crash-plugin');
+    const jsonPayload = JSON.parse(guardOut[0]);
+    assert.equal(jsonPayload.culprit, 'demo-crash-plugin');
+    assert.match(jsonPayload.report, /二分步数\*\*：1 步/);
+
+    // 3. runAutoBisect invokes onStep on 1-step fast-path
+    const stepsSeen = [];
+    await runAutoBisect({
+      yaml,
+      errorLog: 'dsh desktop host exited with 1: demo-crash-plugin: boom',
+      runner: async () => ({ ok: true }),
+      onStep: (s) => stepsSeen.push(s),
+    });
+    assert.equal(stepsSeen.length, 1);
+    assert.equal(stepsSeen[0].fastPath, true);
+    assert.equal(stepsSeen[0].ok, true);
+
+    // 4. readRecentHostCrashLog locates crash-*-host.log fallback
+    const crashPath = path.join(logsDir, 'crash-2026-12-25T20-09-28-host.log');
+    fs.writeFileSync(
+      crashPath,
+      'dsh desktop host exited with 1: demo-crash-plugin: file log crash\n',
+      'utf8',
+    );
+    const recent = readRecentHostCrashLog({ dshHome: tmpHome, sinceMs: Date.now() - 5000 });
+    assert.ok(recent);
+    assert.match(recent.contents, /demo-crash-plugin/);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }

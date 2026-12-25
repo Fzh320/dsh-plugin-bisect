@@ -24,6 +24,7 @@ export function extractErrorHints(errorLog = '') {
     { re: /ERR_MODULE_NOT_FOUND[^\n]*?['"]([^'"]+)['"]/gi, reason: 'missing_module' },
     { re: /web boot:\s*\d+\s*entr(?:y|ies)\s+did not activate[^\n]*?([@a-zA-Z0-9._/-]+)/gi, reason: 'did_not_activate' },
     { re: /Failed to load plugin\s+['"]?([@a-zA-Z0-9._/-]+)['"]?/gi, reason: 'load_failure' },
+    { re: /dsh desktop host exited with\s+(?!0\b)\d+\s*:\s*([@a-zA-Z0-9._/-]+)\s*:/gi, reason: 'desktop_host_exit' },
   ];
 
   for (const { re, reason } of patterns) {
@@ -80,7 +81,7 @@ export function runPreflight(rawYaml, errorLog = '', { extraPlugins = [] } = {})
       pluginId: matched ? matched.id : hint.packageName,
       matchedInPatch: Boolean(matched),
       messageZh: matched
-        ? `启动日志直接点名了 ${matched.id}（${hint.reason === 'missing_module' ? '模块缺失' : '加载/激活失败'}）`
+        ? `启动日志直接点名了 ${matched.id}（${hint.reason === 'missing_module' ? '模块缺失' : hint.reason === 'desktop_host_exit' ? '桌面宿主异常退出' : '加载/激活失败'}）`
         : `启动日志提示缺失或异常模块：${hint.packageName}`,
       messageEn: matched
         ? `Boot log directly points to ${matched.id} (${hint.reason})`

@@ -83,6 +83,7 @@ export function buildGuardLauncherSpec({
   nodeBin = process.execPath || 'node',
   cliPath = 'npx dsh-plugin-bisect',
   useDirectCli = true,
+  useUi = true,
   lang = 'zh',
 } = {}) {
   const cmdTokens = Array.isArray(launchCmd)
@@ -90,6 +91,7 @@ export function buildGuardLauncherSpec({
     : splitCommandString(launchCmd);
   const resolvedOutDir = outDir || detectDesktopDir({ platform, dshHome });
   const baseArgs = ['--guard'];
+  if (useUi) baseArgs.push('--ui');
   if (dshHome) baseArgs.push('--dsh-home', dshHome);
   if (profile) baseArgs.push('--profile', profile);
   if (lang === 'en' || lang === 'zh') baseArgs.push('--lang', lang);

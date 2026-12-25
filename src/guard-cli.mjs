@@ -269,14 +269,63 @@ function copyDirSyncRecursive(srcDir, destDir) {
       copyDirSyncRecursive(srcPath, destPath);
     } else if (entry.isSymbolicLink()) {
       const linkTarget = fs.readlinkSync(srcPath);
-      fs.symlinkSync(linkTarget, destPath);
+      if (process.platform === 'win32') {
+        let isDirLink = false;
+        try {
+          isDirLink = fs.statSync(srcPath).isDirectory();
+        } catch {
+          isDirLink = false;
+        }
+        fs.symlinkSync(linkTarget, destPath, isDirLink ? 'junction' : 'file');
+      } else {
+        fs.symlinkSync(linkTarget, destPath);
+      }
     } else {
       fs.copyFileSync(srcPath, destPath);
     }
   }
 }
 
-function createIsolatedDshHome({ sourceDshHome, profile, yaml }) {
+export function readRecentHostCrashLog({ dshHome, sinceMs = 0 } = {}) {
+  if (!dshHome) return null;
+  const candidateDirs = [
+    path.join(dshHome, 'electron-userdata', 'logs'),
+    path.join(dshHome, 'logs'),
+  ];
+  const matches = [];
+  for (const dir of candidateDirs) {
+    if (!fs.existsSync(dir)) continue;
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (!/^crash-.*-host\.log$/i.test(name)) continue;
+        const fullPath = path.join(dir, name);
+        const stat = fs.statSync(fullPath);
+        if (stat.mtimeMs >= sinceMs - 2000) {
+          matches.push({ fullPath, mtimeMs: stat.mtimeMs });
+        }
+      }
+    } catch {
+      // ignore unreadable log dir
+    }
+  }
+  matches.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  if (matches.length === 0) return null;
+  try {
+    return {
+      filePath: matches[0].fullPath,
+      contents: fs.readFileSync(matches[0].fullPath, 'utf8').slice(-16384),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function appendBoundedTail(current, chunkStr, maxChars = 65536) {
+  const combined = current + chunkStr;
+  return combined.length > maxChars ? combined.slice(-maxChars) : combined;
+}
+
+export function createIsolatedDshHome({ sourceDshHome, profile, yaml }) {
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-'));
   const targetProfileDir = path.join(tempHome, 'profiles', profile);
   fs.mkdirSync(targetProfileDir, { recursive: true });
@@ -284,11 +333,27 @@ function createIsolatedDshHome({ sourceDshHome, profile, yaml }) {
   const sourceProfileDir = path.join(sourceDshHome, 'profiles', profile);
   if (fs.existsSync(sourceProfileDir)) {
     for (const entry of fs.readdirSync(sourceProfileDir, { withFileTypes: true })) {
-      if (entry.name === PATCH_FILENAME || entry.name.startsWith(BAK_PREFIX)) {
+      if (
+        entry.name === PATCH_FILENAME ||
+        entry.name.startsWith(BAK_PREFIX) ||
+        entry.name === 'logs'
+      ) {
         continue;
       }
       const srcPath = path.join(sourceProfileDir, entry.name);
       const destPath = path.join(targetProfileDir, entry.name);
+      if (entry.name === 'node_modules' && (entry.isDirectory() || entry.isSymbolicLink())) {
+        try {
+          fs.symlinkSync(
+            srcPath,
+            destPath,
+            process.platform === 'win32' ? 'junction' : 'dir',
+          );
+          continue;
+        } catch {
+          // Fall back to copy if symlink/junction is disallowed
+        }
+      }
       if (entry.isDirectory()) {
         copyDirSyncRecursive(srcPath, destPath);
       } else {
@@ -306,37 +371,49 @@ function createIsolatedDshHome({ sourceDshHome, profile, yaml }) {
   };
 }
 
-function executeProcess(command, args, { env, shell = false, capture = false } = {}) {
+function executeProcess(
+  command,
+  args,
+  { env, shell = false, capture = false, tee = false } = {},
+) {
   return new Promise((resolve) => {
     const inv = normalizeSpawnInvocation(command, args, { shell });
+    const stdio = capture
+      ? [tee ? 'inherit' : 'ignore', 'pipe', 'pipe']
+      : 'inherit';
     const child = spawn(inv.command, inv.args, {
       env: { ...process.env, ...env },
       shell: inv.shell,
       windowsVerbatimArguments: inv.windowsVerbatimArguments,
-      stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+      stdio,
     });
 
     let stdout = '';
     let stderr = '';
     if (capture) {
       child.stdout?.on('data', (chunk) => {
-        stdout += chunk.toString();
+        const text = chunk.toString();
+        stdout = appendBoundedTail(stdout, text);
+        if (tee) process.stdout.write(chunk);
       });
       child.stderr?.on('data', (chunk) => {
-        stderr += chunk.toString();
+        const text = chunk.toString();
+        stderr = appendBoundedTail(stderr, text);
+        if (tee) process.stderr.write(chunk);
       });
     }
 
     child.on('error', (error) => {
       resolve({
         code: 1,
+        signal: null,
         stdout,
         stderr: stderr ? `${stderr}\n${error.message}` : error.message,
       });
     });
 
-    child.on('close', (code) => {
-      resolve({ code: code ?? 1, stdout, stderr });
+    child.on('close', (code, signal) => {
+      resolve({ code: code ?? 1, signal: signal ?? null, stdout, stderr });
     });
   });
 }
@@ -416,6 +493,18 @@ export async function runAutoBisect({
         stepNumber: 1,
         fastPath: true,
       });
+      if (onStep) {
+        onStep({
+          stepNumber: 1,
+          maxSteps: probe.ok ? 1 : maxStepsFor(active.length),
+          enabledCount: Math.max(0, active.length - 1),
+          disabledCount: 1,
+          ok: probe.ok,
+          reasons: probe.reasons || [],
+          summary: probe.summary || '',
+          fastPath: true,
+        });
+      }
       if (probe.ok) {
         return {
           outcome: 'found',
@@ -641,17 +730,24 @@ export async function runGuardMode({
         executeProcess(cmdArgs[0], cmdArgs.slice(1), {
           env: { DSH_HOME: target.dshHome },
           shell: false,
-          capture: false,
+          capture: true,
+          tee: !json,
         }));
 
-    // 1. Launch DSH normally. Stay completely silent when exit code is 0 AND no fatal log/anomaly is detected.
+    // 1. Launch DSH normally with live tee capture. Check exit code, logs, and recent host crash file.
+    const launchStartedAt = Date.now();
     const initial = await runLaunch();
+    const crashFile = readRecentHostCrashLog({
+      dshHome: target.dshHome,
+      sinceMs: launchStartedAt,
+    });
+    const combinedInitialStderr = [initial.stderr, crashFile?.contents].filter(Boolean).join('\n');
     const initialVerdict = inspectProbeResult({
       code: initial.code,
       signal: initial.signal,
       timedOut: initial.timedOut,
       stdout: initial.stdout || '',
-      stderr: initial.stderr || '',
+      stderr: combinedInitialStderr,
       healthChecked: initial.healthChecked,
       healthOk: initial.healthOk,
       healthStatus: initial.healthStatus,
@@ -663,6 +759,8 @@ export async function runGuardMode({
       }
       return { exitCode: 0, action: 'none' };
     }
+
+    const initialErrorLog = [combinedInitialStderr, initial.stdout].filter(Boolean).join('\n');
 
     // 2. Crash intercepted externally before/outside DSH boot!
     const source = loadSourcePatch({
@@ -688,7 +786,7 @@ export async function runGuardMode({
     });
 
     if (!json && useUi) {
-      const errorLog = [initial.stderr, initial.stdout].filter(Boolean).join('\n');
+      const errorLog = initialErrorLog;
       const ui = await startRecoveryUiServer({
         lang,
         sourceLabel: source.sourceLabel,
@@ -810,7 +908,7 @@ export async function runGuardMode({
       yaml: source.yaml,
       bundlePlugins,
       runner,
-      errorLog: [initial.stderr, initial.stdout].filter(Boolean).join('\n'),
+      errorLog: initialErrorLog,
       onStep: json
         ? undefined
         : ({ stepNumber, maxSteps, enabledCount, disabledCount, ok, reasons }) => {
@@ -843,7 +941,7 @@ export async function runGuardMode({
       totalPlugins: result.totalPlugins,
       preservedCount: result.preservedCount,
       history: result.history,
-      errorLog: [initial.stderr, initial.stdout].filter(Boolean).join('\n'),
+      errorLog: initialErrorLog,
       sourceLabel: source.sourceLabel,
       lang,
     });
@@ -943,6 +1041,7 @@ export function parseArgs(argv) {
     else if (arg === '--dry-run') options.dryRun = true;
     else if (arg === '--json') options.json = true;
     else if (arg === '--ui') options.ui = true;
+    else if (arg === '--no-ui') options.ui = false;
     else if (arg === '--preview-ui') options.previewUi = true;
     else if (arg === '--help' || arg === '-h') options.help = true;
     else if (arg === '--lang' && argv[i + 1]) options.lang = argv[++i];
@@ -965,7 +1064,7 @@ function printHelp() {
   process.stdout.write(`dsh-plugin-bisect - Zero-dependency pre-launch crash guard & autonomous plugin bisector for DSH
 
 Usage:
-  dsh-plugin-bisect --guard [--ui] [--health-url <url>] [--timeout-ms <ms>] -- <dsh launch command...>
+  dsh-plugin-bisect --guard [--ui | --no-ui] [--health-url <url>] [--timeout-ms <ms>] -- <dsh launch command...>
   dsh-plugin-bisect --preview-ui [--lang zh|en]
   dsh-plugin-bisect --install-launcher [--launch-cmd "<cmd>"] [--out-dir <dir>]
   dsh-plugin-bisect --remove-launcher [--out-dir <dir>]
@@ -975,6 +1074,7 @@ Usage:
 Options:
   --guard             Wrap DSH launch; silent on exit 0, runs autonomous bisect on crash
   --ui                Open local loopback crash-recovery popup dialog on failure
+  --no-ui             Use terminal recovery menu even when invoked with --ui
   --preview-ui        Launch an interactive preview of the recovery popup dialog (safe mock data)
   --health-url <url>  Autonomous HTTP health probe (verifies 2xx, non-empty body, no fatal markers)
   --timeout-ms <ms>   Startup/probe timeout before treating a hang as failure (default: 15000)

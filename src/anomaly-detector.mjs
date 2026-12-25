@@ -47,6 +47,7 @@ export const DEFAULT_FATAL_PATTERNS = [
   { kind: 'unhandled_error', re: /\b(?:UnhandledPromiseRejection|uncaughtException|FATAL ERROR)\b/i },
   { kind: 'plugin_load_error', re: /Failed to load plugin\b/i },
   { kind: 'plugin_load_error', re: /web boot:\s*\d+\s*entr(?:y|ies)\s+did not activate/i },
+  { kind: 'desktop_host_exit', re: /dsh desktop host exited with\s+(?!0\b)\d+(?:\s*:\s*[^\r\n]*)?/i },
   { kind: 'renderer_error', re: /\b(?:ChunkLoadError|Hydration failed|ErrorBoundary|Rendered empty root)\b/i },
 ];
 

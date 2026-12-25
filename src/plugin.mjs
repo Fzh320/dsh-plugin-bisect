@@ -37,6 +37,7 @@ export function createPluginActions(config = {}) {
     launchCmd: config.launchCmd || 'dsh',
     cliPath: config.cliPath || DEFAULT_CLI_PATH,
     useDirectCli: config.useDirectCli !== false,
+    useUi: config.useUi !== false,
     lang: config.lang || 'zh',
   };
 
