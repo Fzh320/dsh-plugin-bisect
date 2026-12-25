@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-plugin-bisect
+      name: 'dsh-plugin-bisect/plugin'
