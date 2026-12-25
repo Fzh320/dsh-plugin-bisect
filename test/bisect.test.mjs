@@ -1,0 +1,794 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { test } from 'node:test';
+import { promisify } from 'node:util';
+import {
+  LAUNCHER_MARKER,
+  answerBad,
+  answerGood,
+  answerSkip,
+  buildGuardLauncherSpec,
+  buildIssueReport,
+  createBisectSession,
+  createGuardLauncher,
+  inspectProbeResult,
+  maxStepsFor,
+  mergeProfilePlugins,
+  normalizeSpawnInvocation,
+  parseCordisPatch,
+  probeHealthUrl,
+  redactReportText,
+  removeGuardLauncher,
+  runAutoProbeProcess,
+  runPreflight,
+  setDisabledPluginsInYaml,
+  startRecoveryUiServer,
+  summarizePatchDiff,
+  undoStep,
+} from '../src/index.mjs';
+import { apply as applyBisectPlugin, name as pluginName } from '../src/plugin.mjs';
+import {
+  discoverBundlePlugins,
+  findLatestBackup,
+  restoreLatestBackup,
+  runAutoBisect,
+  runGuardMode,
+} from '../src/guard-cli.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const SAMPLE_PATCH = `# User preferences comment must stay intact
+- id: web-theme
+  theme: dark
+  locale: zh-CN
+
+- insert:
+    - id: core-web
+      name: '@deepseek-ai/dsh-web-app'
+    - id: plugin-a
+      name: 'dsh-plugin-a'
+    - id: plugin-b
+      name: 'dsh-plugin-b' # keep inline note
+    - id: broken-widget
+      name: '@local/broken-widget'
+    - id: plugin-d
+      name: 'dsh-plugin-d'
+      disabled: false
+    - id: already-off
+      name: 'dsh-already-off'
+      disabled: true
+`;
+
+test('parseCordisPatch handles comments, overrides, quoted names, disabled flags, and CRLF', () => {
+  const crlf = SAMPLE_PATCH.replace(/\n/g, '\r\n');
+  const parsed = parseCordisPatch(crlf);
+
+  assert.equal(parsed.eol, '\r\n');
+  assert.equal(parsed.isSanitizedEmpty, false);
+  assert.equal(parsed.entries.length, 7);
+
+  const core = parsed.entries.find((e) => e.id === 'core-web');
+  assert.equal(core?.protected, true);
+  assert.equal(core?.section, 'insert');
+
+  const pluginB = parsed.entries.find((e) => e.id === 'plugin-b');
+  assert.equal(pluginB?.name, 'dsh-plugin-b');
+
+  const alreadyOff = parsed.entries.find((e) => e.id === 'already-off');
+  assert.equal(alreadyOff?.disabled, true);
+
+  const override = parsed.entries.find((e) => e.id === 'web-theme');
+  assert.equal(override?.section, 'override');
+
+  const empty = parseCordisPatch('[]\n');
+  assert.equal(empty.isSanitizedEmpty, true);
+});
+
+test('setDisabledPluginsInYaml disables only target plugin while preserving comments and settings', () => {
+  const next = setDisabledPluginsInYaml(SAMPLE_PATCH, ['broken-widget']);
+  assert.match(next, /# User preferences comment must stay intact/);
+  assert.match(next, /theme: dark/);
+  assert.match(next, /locale: zh-CN/);
+  assert.match(next, /# keep inline note/);
+
+  const diff = summarizePatchDiff(SAMPLE_PATCH, next);
+  assert.deepEqual(diff, [
+    {
+      id: 'broken-widget',
+      name: '@local/broken-widget',
+      change: 'disabled',
+      disabled: true,
+    },
+  ]);
+
+  const reEnabled = setDisabledPluginsInYaml(next, [], { enableIds: ['broken-widget'] });
+  assert.deepEqual(summarizePatchDiff(next, reEnabled), [
+    {
+      id: 'broken-widget',
+      name: '@local/broken-widget',
+      change: 'enabled',
+      disabled: false,
+    },
+  ]);
+});
+
+test('runPreflight catches duplicate IDs, missing name, and ERR_MODULE_NOT_FOUND log hints', () => {
+  const yaml = `- insert:
+    - id: dup-a
+      name: 'pkg-a'
+    - id: dup-a
+      name: 'pkg-a-v2'
+    - id: no-name-entry
+    - id: stale-mod
+      name: '@local/stale-mod'
+`;
+  const log = "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@local/stale-mod' imported from boot";
+  const result = runPreflight(yaml, log);
+
+  assert.ok(result.issues.some((i) => i.code === 'duplicate_id' && i.pluginId === 'dup-a'));
+  assert.ok(result.issues.some((i) => i.code === 'missing_name' && i.pluginId === 'no-name-entry'));
+  assert.deepEqual(result.directSuspectIds, ['stale-mod']);
+});
+
+test('createBisectSession converges in at most log2(16)=4 steps and supports undo/skip', () => {
+  const plugins = Array.from({ length: 16 }, (_, idx) => ({
+    id: `p-${idx + 1}`,
+    name: `plugin-${idx + 1}`,
+    disabled: false,
+    protected: false,
+  }));
+  const culpritId = 'p-11';
+  assert.equal(maxStepsFor(16), 4);
+
+  let session = createBisectSession(plugins);
+  assert.equal(session.status, 'running');
+  assert.equal(session.maxSteps, 4);
+
+  // Exercise wrong turn + undo on step 1
+  const wrongTurn = answerBad(session);
+  const undone = undoStep(wrongTurn);
+  assert.equal(undone.stepNumber, 1);
+  assert.deepEqual(undone.enabledIds, session.enabledIds);
+
+  // Exercise skip/rotate
+  const skipped = answerSkip(session);
+  assert.equal(skipped.candidates.length, 16);
+  session = undoStep(skipped);
+
+  while (session.status === 'running') {
+    const culpritInEnabled = session.enabledIds.includes(culpritId);
+    session = culpritInEnabled ? answerBad(session) : answerGood(session);
+  }
+
+  assert.equal(session.outcome, 'found');
+  assert.equal(session.culprit?.id, culpritId);
+  assert.ok(session.history.length <= 4);
+
+  // Edge cases: 0 and 1 candidate
+  assert.equal(createBisectSession([]).outcome, 'no_candidates');
+  const single = createBisectSession([plugins[0]]);
+  assert.equal(single.outcome, 'found');
+  assert.equal(single.culprit?.id, 'p-1');
+});
+
+test('redactReportText & buildIssueReport strip home paths and API keys in zh and en', () => {
+  const dirty =
+    'Failed loading /Users/alice/dsh/mod.js and C:\\Users\\bob\\app.js with sk-1234567890abcdef and ghp_abcdefghijklmno and Bearer eyJhbGciOiJIUzI1NiJ9.abc';
+  const clean = redactReportText(dirty);
+  assert.ok(!clean.includes('alice'));
+  assert.ok(!clean.includes('bob'));
+  assert.ok(!clean.includes('sk-1234567890abcdef'));
+  assert.ok(!clean.includes('ghp_abcdefghijklmno'));
+  assert.ok(!clean.includes('eyJhbGciOiJIUzI1NiJ9'));
+
+  const zhReport = buildIssueReport({
+    culprit: { id: 'broken-widget', name: '@local/broken-widget' },
+    totalPlugins: 8,
+    preservedCount: 7,
+    history: [{}, {}, {}],
+    errorLog: dirty,
+    lang: 'zh',
+  });
+  assert.match(zhReport, /定位插件/);
+  assert.match(zhReport, /broken-widget/);
+  assert.ok(!zhReport.includes('alice'));
+
+  const enReport = buildIssueReport({
+    culprit: { id: 'broken-widget', name: '@local/broken-widget' },
+    totalPlugins: 8,
+    preservedCount: 7,
+    history: [{}, {}, {}],
+    errorLog: dirty,
+    lang: 'en',
+  });
+  assert.match(enReport, /Isolated plugin/);
+  assert.ok(!enReport.includes('sk-1234567890abcdef'));
+});
+
+test('runAutoBisect isolates single broken plugin without modifying original YAML', async () => {
+  const res = await runAutoBisect({
+    yaml: SAMPLE_PATCH,
+    runner: async ({ yaml }) => {
+      const parsed = parseCordisPatch(yaml);
+      const isBrokenActive = parsed.activePlugins.some((p) => p.id === 'broken-widget');
+      return { ok: !isBrokenActive, output: isBrokenActive ? 'Boom' : 'OK' };
+    },
+  });
+
+  assert.equal(res.outcome, 'found');
+  assert.equal(res.culprit?.id, 'broken-widget');
+  assert.equal(res.diff.length, 1);
+  assert.equal(res.diff[0].id, 'broken-widget');
+  assert.match(res.patchedYaml, /# User preferences comment must stay intact/);
+});
+
+test('end-to-end --guard catches crashing fake DSH, rescues .bak-*, disables only culprit, and --restore recovers original', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-guard-e2e-'));
+  const profileDir = path.join(tmpHome, 'profiles', 'web');
+  fs.mkdirSync(profileDir, { recursive: true });
+
+  const patchPath = path.join(profileDir, 'cordis.patch.yml');
+  fs.writeFileSync(patchPath, SAMPLE_PATCH, 'utf8');
+
+  const fakeDsh = path.join(tmpHome, 'fake-dsh.mjs');
+  fs.writeFileSync(
+    fakeDsh,
+    `import fs from 'node:fs';
+import path from 'node:path';
+const home = process.env.DSH_HOME;
+const patch = fs.readFileSync(path.join(home, 'profiles', 'web', 'cordis.patch.yml'), 'utf8');
+const lines = patch.split(/\\r?\\n/);
+let inBroken = false;
+let brokenDisabled = false;
+for (const line of lines) {
+  if (/id:\\s*broken-widget/.test(line)) { inBroken = true; continue; }
+  if (inBroken && /^\\s*-\\s+/.test(line)) break;
+  if (inBroken && /disabled:\\s*true/.test(line)) brokenDisabled = true;
+}
+if (!brokenDisabled) {
+  console.error("Failed to load plugin '@local/broken-widget'");
+  process.exit(1);
+}
+process.exit(0);
+`,
+    'utf8',
+  );
+
+  try {
+    // 1. Run --guard on crashing profile
+    const logs = [];
+    const res = await runGuardMode({
+      cmdArgs: [process.execPath, fakeDsh],
+      dshHome: tmpHome,
+      profile: 'web',
+      lang: 'en',
+      nonInteractiveChoice: '1',
+      autoRelaunch: true,
+      io: {
+        write: (line) => logs.push(line),
+        prompt: async () => '1',
+        close: () => {},
+      },
+    });
+
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.action, 'disabled_and_relaunched');
+    assert.equal(res.culprit, 'broken-widget');
+    assert.ok(findLatestBackup(profileDir));
+
+    const fixedYaml = fs.readFileSync(patchPath, 'utf8');
+    assert.match(fixedYaml, /# User preferences comment must stay intact/);
+    const diff = summarizePatchDiff(SAMPLE_PATCH, fixedYaml);
+    assert.deepEqual(diff, [
+      { id: 'broken-widget', name: '@local/broken-widget', change: 'disabled', disabled: true },
+    ]);
+
+    // 2. Subsequent normal launch via --guard exits silently with code 0
+    const silentLogs = [];
+    const cleanRun = await runGuardMode({
+      cmdArgs: [process.execPath, fakeDsh],
+      dshHome: tmpHome,
+      profile: 'web',
+      io: {
+        write: (line) => silentLogs.push(line),
+        prompt: async () => '1',
+        close: () => {},
+      },
+    });
+    assert.equal(cleanRun.exitCode, 0);
+    assert.equal(cleanRun.action, 'none');
+    assert.equal(silentLogs.length, 0);
+
+    // 3. Rescue from sanitized `[]` + `.bak-*`
+    fs.writeFileSync(patchPath, '[]\n', 'utf8');
+    const rescued = await runGuardMode({
+      cmdArgs: [process.execPath, fakeDsh],
+      dshHome: tmpHome,
+      profile: 'web',
+      fromBak: true,
+      lang: 'zh',
+      nonInteractiveChoice: '1',
+      autoRelaunch: false,
+      io: {
+        write: () => {},
+        prompt: async () => '1',
+        close: () => {},
+      },
+    });
+    assert.equal(rescued.culprit, 'broken-widget');
+    const rescuedYaml = fs.readFileSync(patchPath, 'utf8');
+    assert.match(rescuedYaml, /theme: dark/);
+
+    // 4. --restore via real CLI binary restores backup byte-identically
+    const binPath = path.resolve(process.cwd(), 'bin', 'dsh-plugin-bisect.mjs');
+    const backupFile = findLatestBackup(profileDir);
+    const expectedBackup = fs.readFileSync(backupFile.fullPath, 'utf8');
+    await execFileAsync(process.execPath, [binPath, '--restore', '--dsh-home', tmpHome, '--profile', 'web']);
+    assert.equal(fs.readFileSync(patchPath, 'utf8'), expectedBackup);
+
+    // Also confirm restoreLatestBackup helper returns metadata
+    const restoreMeta = restoreLatestBackup(profileDir);
+    assert.equal(restoreMeta.restored, true);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('buildGuardLauncherSpec generates valid win32, darwin, and linux standalone launchers', () => {
+  const win = buildGuardLauncherSpec({
+    platform: 'win32',
+    outDir: 'C:\\Users\\Alice Smith\\Desktop',
+    dshHome: 'C:\\Users\\Alice Smith\\.dsh',
+    profile: 'web',
+    launchCmd: 'dsh web',
+    nodeBin: 'C:\\Program Files\\nodejs\\node.exe',
+    cliPath: 'C:\\tools\\dsh-plugin-bisect\\bin\\dsh-plugin-bisect.mjs',
+    lang: 'zh',
+  });
+  assert.equal(win.fileName, 'DSH Guard.cmd');
+  assert.ok(win.contents.includes(LAUNCHER_MARKER));
+  assert.ok(win.contents.includes('\r\n'));
+  assert.ok(win.contents.includes('--guard'));
+
+  const mac = buildGuardLauncherSpec({
+    platform: 'darwin',
+    outDir: '/Users/alice/Desktop',
+    dshHome: '/Users/alice/.dsh',
+    profile: 'web',
+    launchCmd: 'dsh web',
+    nodeBin: '/usr/local/bin/node',
+    cliPath: '/opt/dsh bisect/cli.mjs',
+    lang: 'en',
+  });
+  assert.equal(mac.fileName, 'DSH Guard.command');
+  assert.equal(mac.executable, true);
+  assert.ok(mac.contents.startsWith('#!/bin/sh\n'));
+  assert.ok(mac.contents.includes("'/opt/dsh bisect/cli.mjs'"));
+
+  const linux = buildGuardLauncherSpec({
+    platform: 'linux',
+    outDir: '/home/alice/Desktop',
+    dshHome: '/home/alice/.dsh',
+    profile: 'web',
+    launchCmd: 'dsh web',
+    lang: 'zh',
+  });
+  assert.equal(linux.fileName, 'dsh-guard.desktop');
+  assert.ok(linux.contents.includes('[Desktop Entry]'));
+  assert.ok(linux.contents.includes('Terminal=true'));
+  assert.ok(linux.contents.includes(LAUNCHER_MARKER));
+});
+
+test('createGuardLauncher, removeGuardLauncher, CLI flags, and plugin entry stay strictly opt-in', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-launcher-test-'));
+  const tmpHome = path.join(tmpDir, 'dsh-home');
+  const outDir = path.join(tmpDir, 'desktop');
+  fs.mkdirSync(path.join(tmpHome, 'profiles', 'web'), { recursive: true });
+  fs.writeFileSync(path.join(tmpHome, 'profiles', 'web', 'cordis.patch.yml'), SAMPLE_PATCH, 'utf8');
+
+  try {
+    // 1. Plugin apply() must NOT auto-create any shortcut on load
+    assert.equal(pluginName, 'dsh-plugin-bisect');
+    let providedName = '';
+    const actions = applyBisectPlugin(
+      {
+        provide(k) {
+          providedName = k;
+        },
+      },
+      { dshHome: tmpHome, profile: 'web', outDir },
+    );
+    assert.equal(providedName, 'dshPluginBisect');
+    assert.equal(actions.getStatus().launcher.exists, false);
+
+    // 2. Explicit opt-in creation works and marks file safely
+    const created = actions.installLauncher({ launchCmd: 'dsh web' });
+    assert.equal(created.created, true);
+    assert.equal(fs.existsSync(created.filePath), true);
+    assert.equal(actions.getStatus().launcher.managedByBisect, true);
+
+    // 3. Refuse to overwrite or delete an unrelated file without our marker
+    fs.writeFileSync(created.filePath, '# custom user script\n', 'utf8');
+    const refusedOverwrite = createGuardLauncher({ dshHome: tmpHome, profile: 'web', outDir });
+    assert.equal(refusedOverwrite.created, false);
+    assert.equal(refusedOverwrite.reason, 'unmanaged_file_exists');
+
+    const refusedRemove = removeGuardLauncher({ dshHome: tmpHome, profile: 'web', outDir });
+    assert.equal(refusedRemove.removed, false);
+    assert.equal(refusedRemove.reason, 'unmanaged_file');
+
+    // 4. Clean up unrelated file, then exercise real CLI --install-launcher / --remove-launcher
+    fs.unlinkSync(created.filePath);
+    const binPath = path.resolve(process.cwd(), 'bin', 'dsh-plugin-bisect.mjs');
+    const { stdout: installOut } = await execFileAsync(process.execPath, [
+      binPath,
+      '--install-launcher',
+      '--dsh-home',
+      tmpHome,
+      '--out-dir',
+      outDir,
+      '--launch-cmd',
+      'dsh web',
+      '--json',
+    ]);
+    const installJson = JSON.parse(installOut);
+    assert.equal(installJson.created, true);
+    assert.equal(fs.existsSync(installJson.filePath), true);
+
+    const { stdout: removeOut } = await execFileAsync(process.execPath, [
+      binPath,
+      '--remove-launcher',
+      '--dsh-home',
+      tmpHome,
+      '--out-dir',
+      outDir,
+      '--json',
+    ]);
+    const removeJson = JSON.parse(removeOut);
+    assert.equal(removeJson.removed, true);
+    assert.equal(fs.existsSync(installJson.filePath), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('inspectProbeResult catches soft exit-0 log errors, timeouts, and failed health probes autonomously', () => {
+  assert.equal(inspectProbeResult({ code: 0, stdout: 'DSH ready' }).ok, true);
+
+  const exitFail = inspectProbeResult({ code: 1 });
+  assert.equal(exitFail.ok, false);
+  assert.ok(exitFail.reasons.some((r) => r.kind === 'exit_code'));
+
+  const softLogFail = inspectProbeResult({
+    code: 0,
+    stderr: 'TypeError: Cannot read properties of undefined (reading "panel")\nChunkLoadError: Loading chunk 4 failed',
+  });
+  assert.equal(softLogFail.ok, false);
+  assert.ok(softLogFail.reasons.some((r) => r.kind === 'runtime_error'));
+  assert.ok(softLogFail.reasons.some((r) => r.kind === 'renderer_error'));
+
+  const timeoutFail = inspectProbeResult({ code: 0, timedOut: true });
+  assert.equal(timeoutFail.ok, false);
+  assert.ok(timeoutFail.reasons.some((r) => r.kind === 'timeout'));
+
+  const healthFail = inspectProbeResult({ code: 0, healthChecked: true, healthOk: false, healthStatus: 500 });
+  assert.equal(healthFail.ok, false);
+  assert.ok(healthFail.reasons.some((r) => r.kind === 'health_check'));
+});
+
+test('runAutoProbeProcess isolates silent exit-0 soft crash and verifies HTTP health probe autonomously', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-soft-e2e-'));
+  const softFake = path.join(tmpHome, 'soft-dsh.mjs');
+  fs.writeFileSync(
+    softFake,
+    `import fs from 'node:fs';
+import path from 'node:path';
+const patch = fs.readFileSync(path.join(process.env.DSH_HOME, 'profiles', 'web', 'cordis.patch.yml'), 'utf8');
+const lines = patch.split(/\\r?\\n/);
+let inBroken = false;
+let disabled = false;
+for (const l of lines) {
+  if (/id:\\s*broken-widget/.test(l)) { inBroken = true; continue; }
+  if (inBroken && /^\\s*-\\s+/.test(l)) break;
+  if (inBroken && /disabled:\\s*true/.test(l)) disabled = true;
+}
+if (!disabled) {
+  console.error('TypeError: Cannot read properties of undefined (reading "render")');
+}
+process.exit(0);
+`,
+    'utf8',
+  );
+
+  // Spin up ephemeral local HTTP health endpoint
+  const server = http.createServer((req, res) => {
+    if (req.url === '/ok') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><div id="root">ready</div></html>');
+    } else if (req.url === '/empty') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('   ');
+    } else {
+      res.writeHead(500);
+      res.end('Error');
+    }
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    const profileDir = path.join(tmpHome, 'profiles', 'web');
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.writeFileSync(path.join(profileDir, 'cordis.patch.yml'), SAMPLE_PATCH, 'utf8');
+
+    // Autonomous soft-crash guard run (process ALWAYS exits 0, yet culprit is caught via log signature!)
+    const guardRes = await runGuardMode({
+      cmdArgs: [process.execPath, softFake],
+      dshHome: tmpHome,
+      profile: 'web',
+      nonInteractiveChoice: '1',
+      autoRelaunch: false,
+      launchRunner: async () => ({
+        code: 0,
+        stderr: 'TypeError: Cannot read properties of undefined (reading "render")',
+      }),
+      io: { write: () => {}, prompt: async () => '1', close: () => {} },
+    });
+    assert.equal(guardRes.culprit, 'broken-widget');
+
+    // Health URL probe distinguishes healthy vs empty vs 500
+    assert.equal((await probeHealthUrl(`http://127.0.0.1:${port}/ok`)).ok, true);
+    assert.equal((await probeHealthUrl(`http://127.0.0.1:${port}/empty`)).ok, false);
+    assert.equal((await probeHealthUrl(`http://127.0.0.1:${port}/bad`)).ok, false);
+
+    // Timeout enforcement catches hung process
+    const hang = await runAutoProbeProcess({
+      command: process.execPath,
+      args: ['-e', 'setTimeout(() => {}, 5000)'],
+      timeoutMs: 180,
+    });
+    assert.equal(hang.ok, false);
+    assert.equal(hang.timedOut, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('startRecoveryUiServer enforces CSRF token, serves CSP-protected dialog, isolates culprit, redacts report, and closes cleanly', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ui-e2e-'));
+  const profileDir = path.join(tmpHome, 'profiles', 'web');
+  fs.mkdirSync(profileDir, { recursive: true });
+  const patchPath = path.join(profileDir, 'cordis.patch.yml');
+  fs.writeFileSync(patchPath, SAMPLE_PATCH, 'utf8');
+
+  const dirtyError =
+    "Failed at /Users/alice/secret/app.js with sk-1234567890abcdef calling '@local/broken-widget'";
+
+  const ui = await startRecoveryUiServer({
+    lang: 'zh',
+    sourceLabel: 'cordis.patch.yml',
+    usedBackup: false,
+    errorExcerpt: dirtyError,
+    openBrowser: false,
+    onAutoBisect: async ({ onStep }) => {
+      const result = await runAutoBisect({
+        yaml: SAMPLE_PATCH,
+        runner: async ({ yaml }) => {
+          const parsed = parseCordisPatch(yaml);
+          const brokenActive = parsed.activePlugins.some((p) => p.id === 'broken-widget');
+          return {
+            ok: !brokenActive,
+            reasons: brokenActive ? [{ kind: 'runtime_error' }] : [],
+          };
+        },
+        onStep,
+      });
+      const backupPath = path.join(profileDir, 'cordis.patch.yml.bak-test');
+      fs.copyFileSync(patchPath, backupPath);
+      fs.writeFileSync(patchPath, result.patchedYaml, 'utf8');
+      return {
+        culprit: result.culprit.id,
+        preservedCount: result.preservedCount,
+        totalPlugins: result.totalPlugins,
+        diffPreview: "    - id: broken-widget\n+     disabled: true",
+        report: buildIssueReport({
+          culprit: result.culprit,
+          totalPlugins: result.totalPlugins,
+          preservedCount: result.preservedCount,
+          history: result.history,
+          errorLog: dirtyError,
+          lang: 'zh',
+        }),
+        backupPath,
+      };
+    },
+    onRestore: async () => restoreLatestBackup(profileDir),
+  });
+
+  try {
+    // 1. HTML loads with strict CSP and zero external asset dependencies
+    const pageRes = await fetch(ui.url);
+    assert.equal(pageRes.status, 200);
+    assert.match(pageRes.headers.get('content-type') || '', /text\/html/);
+    assert.match(pageRes.headers.get('content-security-policy') || '', /default-src 'none'/);
+    const html = await pageRes.text();
+    assert.match(html, /检测到 DSH 启动异常/);
+
+    // 2. Rejects POST without CSRF token
+    const unauthRes = await fetch(`${ui.url}api/auto-bisect`, { method: 'POST' });
+    assert.equal(unauthRes.status, 403);
+
+    // 3. Valid token triggers autonomous bisect and isolates broken-widget
+    const startRes = await fetch(`${ui.url}api/auto-bisect`, {
+      method: 'POST',
+      headers: { 'X-Bisect-Token': ui.token, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(startRes.status, 200);
+
+    let state = null;
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((r) => setTimeout(r, 30));
+      const stateRes = await fetch(`${ui.url}api/state`, {
+        headers: { 'X-Bisect-Token': ui.token },
+      });
+      state = await stateRes.json();
+      if (state.phase === 'resolved') break;
+    }
+
+    assert.equal(state?.phase, 'resolved');
+    assert.equal(state?.culprit, 'broken-widget');
+    assert.ok(fs.existsSync(state?.backupPath));
+    assert.match(fs.readFileSync(patchPath, 'utf8'), /# User preferences comment must stay intact/);
+    assert.ok(!state.report.includes('alice'));
+    assert.ok(!state.report.includes('sk-1234567890abcdef'));
+
+    // 4. Closing dialog resolves waitForAction cleanly
+    const closeRes = await fetch(`${ui.url}api/close`, {
+      method: 'POST',
+      headers: { 'X-Bisect-Token': ui.token },
+    });
+    assert.equal(closeRes.status, 200);
+    const action = await ui.waitForAction();
+    assert.equal(action.action, 'cancelled');
+  } finally {
+    await ui.close();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and profile override append', async () => {
+  // 1. cordis.patch.yml points to dsh-plugin-bisect/plugin matching package.json exports
+  const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
+  const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
+  assert.equal(pkgJson.version, '0.3.1');
+  assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
+  assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
+
+  // 2. Windows .cmd/.bat quoting uses cmd.exe /d /s /c with verbatim arguments
+  const winCmd = normalizeSpawnInvocation(
+    'C:\\Program Files\\DSH\\dsh web.cmd',
+    ['--profile', 'my web'],
+    { platform: 'win32', comSpec: 'C:\\Windows\\System32\\cmd.exe' },
+  );
+  assert.equal(winCmd.command, 'C:\\Windows\\System32\\cmd.exe');
+  assert.equal(winCmd.shell, false);
+  assert.equal(winCmd.windowsVerbatimArguments, true);
+  assert.deepEqual(winCmd.args, [
+    '/d',
+    '/s',
+    '/c',
+    '""C:\\Program Files\\DSH\\dsh web.cmd" --profile "my web""',
+  ]);
+
+  const winExe = normalizeSpawnInvocation('C:\\node\\node.exe', ['script.mjs'], {
+    platform: 'win32',
+  });
+  assert.equal(winExe.command, 'C:\\node\\node.exe');
+  assert.equal(winExe.windowsVerbatimArguments, false);
+
+  const posix = normalizeSpawnInvocation('dsh', ['web'], { platform: 'darwin' });
+  assert.equal(posix.command, 'dsh');
+  assert.equal(posix.shell, false);
+
+  // 3. Bundle plugin discovery finds node_modules & bundles/* (skips self, respects overrides)
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bundle-v031-'));
+  const profileDir = path.join(tmpHome, 'profiles', 'web');
+  const badBundleDir = path.join(profileDir, 'node_modules', '@community', 'bundle-boom');
+  const goodBundleDir = path.join(profileDir, 'bundles', 'good-extra');
+  const selfBundleDir = path.join(profileDir, 'node_modules', 'dsh-plugin-bisect');
+  fs.mkdirSync(badBundleDir, { recursive: true });
+  fs.mkdirSync(goodBundleDir, { recursive: true });
+  fs.mkdirSync(selfBundleDir, { recursive: true });
+
+  try {
+    fs.writeFileSync(
+      path.join(profileDir, 'package.json'),
+      JSON.stringify({ dependencies: { '@community/bundle-boom': '1.0.0' } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(badBundleDir, 'package.json'),
+      JSON.stringify({
+        name: '@community/bundle-boom',
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(badBundleDir, 'cordis.patch.yml'),
+      `- insert:\n    - id: bundle-boom\n      name: '@community/bundle-boom'\n`,
+      'utf8',
+    );
+
+    fs.writeFileSync(
+      path.join(goodBundleDir, 'package.json'),
+      JSON.stringify({
+        name: 'dsh-good-extra',
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(goodBundleDir, 'cordis.patch.yml'),
+      `- insert:\n    - id: good-extra\n      name: 'dsh-good-extra'\n`,
+      'utf8',
+    );
+
+    fs.writeFileSync(
+      path.join(selfBundleDir, 'package.json'),
+      JSON.stringify({
+        name: 'dsh-plugin-bisect',
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(selfBundleDir, 'cordis.patch.yml'),
+      `- insert:\n    - id: dsh-plugin-bisect\n      name: 'dsh-plugin-bisect/plugin'\n`,
+      'utf8',
+    );
+
+    const bundles = discoverBundlePlugins({ dshHome: tmpHome, profileDir });
+    const bundleIds = bundles.map((b) => b.id).sort();
+    assert.deepEqual(bundleIds, ['bundle-boom', 'good-extra']);
+
+    // 4. Auto-bisect isolates bundle-only culprit and appends profile override cleanly
+    const profileYaml = `# Keep comment\n- id: web-theme\n  theme: dark\n`;
+    const res = await runAutoBisect({
+      yaml: profileYaml,
+      bundlePlugins: bundles,
+      runner: async ({ yaml }) => {
+        const parsed = parseCordisPatch(yaml);
+        const disabledOverride = parsed.entries.some(
+          (e) => e.id === 'bundle-boom' && e.disabled === true,
+        );
+        return { ok: disabledOverride };
+      },
+    });
+    assert.equal(res.outcome, 'found');
+    assert.equal(res.culprit?.id, 'bundle-boom');
+    assert.match(res.patchedYaml, /# Keep comment/);
+    assert.match(res.patchedYaml, /- id: bundle-boom\n  disabled: true/);
+    assert.deepEqual(res.diff, [
+      { id: 'bundle-boom', name: 'bundle-boom', change: 'disabled', disabled: true },
+    ]);
+
+    // Empty `[]` patch also turns cleanly into a single override entry
+    const fromEmpty = setDisabledPluginsInYaml('[]\n', ['bundle-boom']);
+    assert.equal(fromEmpty, '- id: bundle-boom\n  disabled: true\n');
+
+    // Profile override with disabled: true masks the discovered bundle plugin
+    const merged = mergeProfilePlugins(parseCordisPatch(res.patchedYaml).entries, bundles);
+    const boomEntry = merged.find((p) => p.id === 'bundle-boom');
+    assert.equal(boomEntry?.disabled, true);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
