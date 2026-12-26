@@ -37,9 +37,14 @@ import {
 } from './patch-parser.mjs';
 import { startRecoveryUiServer } from './recovery-ui.mjs';
 import { startSetupUiServer } from './setup-ui.mjs';
+import { runCleanup } from './cleanup.mjs';
 import {
+  HOST_HEALTHY_STABLE_MS,
+  getProcessStartTimeMs,
   getWatchdogStatus,
+  isHostHealthy,
   isPidAlive,
+  isSameProcess,
   readGuardConfig,
   recordWatchdogError,
   resolveCrashLogDirs,
@@ -1853,7 +1858,7 @@ export async function openSetupUi({
     platform,
     openBrowser,
     cliPath: CLI_ENTRY_PATH,
-    version: '0.4.8',
+    version: '0.4.9',
     getDoctorSummary: () =>
       runDoctor({ dshHome: target.dshHome, profile: target.profile, lang: initialLang }),
     buildLauncherPreview: (opts) => buildGuardLauncherSpec(opts),
@@ -1897,6 +1902,7 @@ export function parseArgs(argv) {
     restore: false,
     installLauncher: false,
     removeLauncher: false,
+    cleanup: false,
     fromBak: false,
     dryRun: false,
     json: false,
@@ -1912,6 +1918,7 @@ export function parseArgs(argv) {
     launchCmd: '',
     outDir: '',
     watchPid: 0,
+    pidStartedAt: null,
     cmdArgs: [],
   };
 
@@ -1936,6 +1943,7 @@ export function parseArgs(argv) {
     else if (arg === '--restore') options.restore = true;
     else if (arg === '--install-launcher') options.installLauncher = true;
     else if (arg === '--remove-launcher') options.removeLauncher = true;
+    else if (arg === '--cleanup' || arg === '--uninstall') options.cleanup = true;
     else if (arg === '--from-bak') options.fromBak = true;
     else if (arg === '--dry-run') options.dryRun = true;
     else if (arg === '--json') options.json = true;
@@ -1956,6 +1964,10 @@ export function parseArgs(argv) {
       const parsed = Number.parseInt(argv[++i], 10);
       if (Number.isFinite(parsed) && parsed >= 0) options.watchPid = parsed;
     }
+    else if (arg === '--pid-started-at' && argv[i + 1]) {
+      const parsed = Number.parseInt(argv[++i], 10);
+      if (Number.isFinite(parsed) && parsed > 0) options.pidStartedAt = parsed;
+    }
     else if (arg === '--launch-cmd' && argv[i + 1]) options.launchCmd = argv[++i];
     else if (arg === '--out-dir' && argv[i + 1]) options.outDir = argv[++i];
   }
@@ -1972,6 +1984,7 @@ Usage:
   dsh-plugin-bisect --watch-daemon [--dsh-home <dir>] [--profile <name>]
   dsh-plugin-bisect --setup | --launcher-ui [--dsh-home <dir>] [--profile <name>]
   dsh-plugin-bisect --install-launcher | --remove-launcher [--out-dir <dir>] -- <dsh launch command...>
+  dsh-plugin-bisect --cleanup | --uninstall [--dsh-home <dir>] [--profile <name>] [--json]
   dsh-plugin-bisect --guard [--ui | --no-ui] [--health-url <url>] [--timeout-ms <ms>] -- <dsh launch command...>
   dsh-plugin-bisect --doctor [--dsh-home <dir>] [--profile <name>] [--json]
   dsh-plugin-bisect --preview-ui [--lang zh|en]
@@ -1985,6 +1998,7 @@ Options:
   --setup             Open fallback standalone Guard Launcher & Auto-Start settings (--launcher-ui)
   --install-launcher  Create desktop standalone DSH Guard launcher shortcut
   --remove-launcher   Remove installed desktop DSH Guard launcher shortcut
+  --cleanup, --uninstall  One-step cleanup: stop watchdog, close recovery windows, remove auto-start/launcher and temp files (keeps user files and DSH data)
   --guard             Wrap DSH launch; silent on exit 0, runs autonomous bisect on crash
   --doctor            Inspect DSH profile, bundles, backups, crash-*-host.log & watchdog status
   --ui                Open local loopback crash-recovery popup dialog on failure
@@ -2003,6 +2017,7 @@ export async function runCrashRecoveryCycle({
   target,
   crash,
   watchedPid = 0,
+  watchedStartedAt = null,
   explicitLaunchCmd = '',
   startupDetectedBinary = '',
   rawLangOpt = 'auto',
@@ -2016,7 +2031,10 @@ export async function runCrashRecoveryCycle({
   startUiFn = startRecoveryUiServer,
   relaunchFn,
   isAlive = isPidAlive,
+  isSameProcessFn = isSameProcess,
   readConfigFn = readGuardConfig,
+  hostHealthyFn,
+  nowFn = Date.now,
   onUiCreated,
 } = {}) {
   const source = loadSourcePatch({
@@ -2053,7 +2071,12 @@ export async function runCrashRecoveryCycle({
 
   // Suppress DSH's native error dialog cleanly only when we have a confirmed relaunch path
   let suppressedNativeDialog = false;
-  if (effectiveLaunchTokens.length > 0 && watchedPid > 0) {
+  if (
+    effectiveLaunchTokens.length > 0 &&
+    watchedPid > 0 &&
+    Number.isFinite(watchedStartedAt) &&
+    isSameProcessFn(watchedPid, watchedStartedAt)
+  ) {
     suppressedNativeDialog = Boolean(terminatePidFn(watchedPid));
   }
 
@@ -2294,17 +2317,23 @@ export async function runCrashRecoveryCycle({
   }
 
   let wakeMonitor = null;
+  let healthySinceMs = 0;
   if (wakeIntervalMs > 0) {
     wakeMonitor = setInterval(() => {
       if (ui.isSettled?.()) return;
       const cfg = readConfigFn(target.dshHome);
-      const supersededHealthy = Boolean(
-        cfg.targetPid &&
-          watchedPid > 0 &&
-          cfg.targetPid !== watchedPid &&
-          isAlive(cfg.targetPid),
-      );
-      if (!cfg.enabled || supersededHealthy) {
+      const nowMs = nowFn();
+      const profile = target.profile || cfg.profile || 'web';
+      const healthy = hostHealthyFn
+        ? Boolean(hostHealthyFn({ profile, now: nowMs }))
+        : isHostHealthy({ dshHome: target.dshHome, profile, now: nowMs });
+      if (healthy) {
+        if (!healthySinceMs) healthySinceMs = nowMs;
+      } else {
+        healthySinceMs = 0;
+      }
+      const hostRecovered = healthySinceMs > 0 && nowMs - healthySinceMs >= HOST_HEALTHY_STABLE_MS;
+      if (!cfg.enabled || hostRecovered) {
         ui.forceClose?.().catch(() => {});
         return;
       }
@@ -2326,6 +2355,7 @@ export async function runCrashRecoveryCycle({
   }
 
   let nextTargetPid = 0;
+  let nextTargetStartedAt = null;
   if (actionResult && actionResult.action === 'relaunch' && effectiveLaunchTokens.length > 0) {
     if (typeof relaunchFn === 'function') {
       const launched = await relaunchFn(effectiveLaunchTokens);
@@ -2349,6 +2379,9 @@ export async function runCrashRecoveryCycle({
       if (typeof child?.unref === 'function') child.unref();
     }
   }
+  if (nextTargetPid > 0) {
+    nextTargetStartedAt = getProcessStartTimeMs(nextTargetPid, { platform: process.platform });
+  }
 
   try {
     await ui.close();
@@ -2359,6 +2392,7 @@ export async function runCrashRecoveryCycle({
   return {
     action: actionResult?.action || 'closed',
     nextTargetPid,
+    nextTargetStartedAt,
     suppressedNativeDialog,
   };
 }
@@ -2374,6 +2408,23 @@ export async function main(argv = process.argv.slice(2)) {
   const rawLangOpt = opts.lang;
   opts.lang = resolveUserLanguage({ explicitLang: rawLangOpt, dshHome: target.dshHome });
   const copy = getCopy(opts.lang);
+
+  if (opts.cleanup) {
+    const res = runCleanup({
+      dshHome: target.dshHome,
+      profile: target.profile,
+    });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(res)}\n`);
+    } else {
+      process.stdout.write(
+        opts.lang === 'en'
+          ? `Cleanup completed: stopped ${res.stoppedWatchdogs.length} watchdog(s), closed ${res.closedRecoveryWindows.length} recovery window(s), removed auto-start/launcher, state and temp files. User files and DSH data were not touched.\n`
+          : `清理完成：已停止 ${res.stoppedWatchdogs.length} 个看门狗、关闭 ${res.closedRecoveryWindows.length} 个恢复窗口，移除了开机自启/桌面启动器、状态与临时文件；未删除用户文件和 DSH 数据。\n`,
+      );
+    }
+    return res.ok ? 0 : 1;
+  }
 
   if (opts.installLauncher) {
     const res = createGuardLauncher({
@@ -2512,6 +2563,7 @@ export async function main(argv = process.argv.slice(2)) {
         profile: target.profile,
         cmdArgs: initialLaunchTokens,
         targetPid: opts.watchDaemon ? 0 : (opts.watchPid !== undefined ? opts.watchPid : 0),
+        targetStartedAt: opts.pidStartedAt,
         exitOnCrash: false,
         daemonMode: Boolean(opts.watchDaemon),
         onCrashDetected: async (crash, loopCtx) => {
@@ -2519,6 +2571,7 @@ export async function main(argv = process.argv.slice(2)) {
             target,
             crash,
             watchedPid: loopCtx?.targetPid || opts.watchPid || 0,
+            watchedStartedAt: loopCtx?.targetStartedAt || opts.pidStartedAt || null,
             explicitLaunchCmd,
             startupDetectedBinary,
             rawLangOpt,

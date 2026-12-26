@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import vm from 'node:vm';
 import {
+  HOST_HEALTHY_STABLE_MS,
   LAUNCHER_MARKER,
   ackFirstRunNotice,
   answerBad,
@@ -18,6 +19,7 @@ import {
   buildGuardLauncherSpec,
   buildIssueReport,
   buildUiPluginList,
+  completeFirstRunConsent,
   createBisectSession,
   createGuardLauncher,
   detectDshLaunchCandidates,
@@ -25,11 +27,13 @@ import {
   enableAutoStart,
   extractErrorHints,
   getAutoStartStatus,
+  getHostHeartbeatPath,
   getPluginRole,
   getWatchdogLogPath,
   getWatchdogStatus,
   initializeFirstRunDefaults,
   inspectProbeResult,
+  isHostHealthy,
   maxStepsFor,
   mergeProfilePlugins,
   normalizeLangPreference,
@@ -45,18 +49,21 @@ import {
   renderSetupDialogHtml,
   resolveUserLanguage,
   runAutoProbeProcess,
+  runCleanup,
   runCrashRecoveryCycle,
   runPreflight,
   runWatchdogLoop,
   setDisabledPluginsInYaml,
   setGuardEnabled,
   spawnWatchdogSidecar,
+  startHostHeartbeat,
   startRecoveryUiServer,
   startSetupUiServer,
   summarizePatchDiff,
   terminatePidCleanly,
   undoStep,
   writeGuardConfig,
+  writeHostHeartbeat,
 } from '../src/index.mjs';
 import { apply as applyBisectPlugin, name as pluginName } from '../src/plugin.mjs';
 import {
@@ -706,7 +713,7 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
   // 1. cordis.patch.yml uses root package specifier so DSH 0.2.2-rc.1 loads dsh.client / client.js
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.4.8');
+  assert.equal(pkgJson.version, '0.4.9');
   assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect'/);
   assert.doesNotMatch(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
@@ -1183,16 +1190,31 @@ test('v0.5.0 unified scheme: watchdog, DSH bottom-left sidebar.footer.action slo
 
     assert.ok(routes.has('/api/dsh-bisect.status'));
     assert.ok(routes.has('/api/dsh-bisect.toggle'));
+    assert.ok(routes.has('/api/dsh-bisect.consent'));
     assert.ok(routes.has('/api/dsh-bisect.ack-notice'));
     assert.ok(routes.has('/api/dsh-bisect.open-setup'));
 
-    // First-run defaults automatically enable Guard & Auto-Start and spawn watchdog once
+    // First run is opt-in: Guard and Auto-Start stay off until the user consents
     const statusBefore = await routes.get('/api/dsh-bisect.status').fetch(new Request('http://127.0.0.1/api/dsh-bisect.status'));
     const statusBeforeJson = await statusBefore.json();
-    assert.equal(statusBeforeJson.enabled, true);
-    assert.equal(statusBeforeJson.autoStart, true);
-    assert.equal(statusBeforeJson.firstRunNoticePending, true);
-    assert.equal(statusBeforeJson.running, true);
+    assert.equal(statusBeforeJson.enabled, false);
+    assert.equal(statusBeforeJson.autoStart, false);
+    assert.equal(statusBeforeJson.consentPending, true);
+    assert.equal(statusBeforeJson.running, false);
+    assert.equal(spawnCalls.length, 0);
+
+    // Explicit consent enables Guard (auto-start remains off unless chosen) and spawns watchdog once
+    const consentRes = await routes.get('/api/dsh-bisect.consent').fetch(
+      new Request('http://127.0.0.1/api/dsh-bisect.consent', {
+        method: 'POST',
+        body: JSON.stringify({ accepted: true, enableGuard: true, autoStart: false }),
+      }),
+    );
+    const consentJson = await consentRes.json();
+    assert.equal(consentJson.enabled, true);
+    assert.equal(consentJson.autoStart, false);
+    assert.equal(consentJson.consentPending, false);
+    assert.equal(consentJson.running, true);
     assert.equal(spawnCalls.length, 1);
 
     const ackRes = await routes.get('/api/dsh-bisect.ack-notice').fetch(
@@ -1454,6 +1476,7 @@ test('v0.4.1 runtime compatibility: inject connection, slot id, env profile prio
         dshHome: watchDshHome,
         targetPid: 22222,
         spawnFn: () => ({ pid: 67890, unref() {} }),
+        isOwnWatchdogFn: () => true,
       });
       assert.equal(spawned.spawned, true);
       assert.equal(spawned.watchPid, 67890);
@@ -1688,7 +1711,7 @@ test('v0.4.4 fixes: root-path client entry, strict Cordis proxy, watchdog lastEr
 
   // 2. client.js includes complete onToggle deps, unreachable/busy UX, PID tooltip, and visibility pause
   const clientCode = fs.readFileSync(path.resolve(process.cwd(), 'client.js'), 'utf8');
-  assert.match(clientCode, /\[refresh,\s*status\.busy,\s*status\.enabled,\s*status\.loading,\s*status\.running,\s*status\.unreachable\]/);
+  assert.match(clientCode, /\[refresh,\s*consentSaving,\s*status\.busy,\s*status\.consentPending,\s*status\.enabled,\s*status\.loading,\s*status\.running,\s*status\.unreachable\]/);
   assert.match(clientCode, /守护: 失联/);
   assert.match(clientCode, /处理中…/);
   assert.match(clientCode, /visibilitychange/);
@@ -1763,6 +1786,13 @@ test('v0.4.4 fixes: root-path client entry, strict Cordis proxy, watchdog lastEr
     const dshHome = path.join(tmpRoot, 'dsh');
     fs.mkdirSync(path.join(dshHome, 'profiles', 'web'), { recursive: true });
     setGuardEnabled(dshHome, true, { profile: 'web' });
+    // Simulate a user who already completed first-run consent in v0.4.9
+    writeGuardConfig(dshHome, {
+      firstRunInitialized: true,
+      consentVersion: 1,
+      consentPending: false,
+      consentAcknowledgedAt: new Date().toISOString(),
+    });
 
     const actions = applyBisectPlugin(
       {
@@ -2671,7 +2701,7 @@ test('v0.4.8 improvements: role/faulty badges, multi-size HiDPI icons, autostart
       assert.equal(fs.existsSync(en.filePath), false);
     }
 
-    // 4. First-run initialization enables Guard + Auto-Start + pending notice; Setup UI toggles & persists settings
+    // 4. First-run initialization is opt-in: Guard + Auto-Start stay off and consent is pending until explicitly agreed
     const setupAutoDir = path.join(tmpRoot, 'setup-autostart');
     const firstInit = initializeFirstRunDefaults(dshHome, {
       profile: 'desktop',
@@ -2679,90 +2709,64 @@ test('v0.4.8 improvements: role/faulty badges, multi-size HiDPI icons, autostart
       allowOsAutoStart: true,
     });
     assert.equal(firstInit.initialized, true);
-    assert.equal(getWatchdogStatus(dshHome).enabled, true);
-    assert.equal(getWatchdogStatus(dshHome).autoStart, true);
-    assert.equal(getWatchdogStatus(dshHome).firstRunNoticePending, true);
-    assert.equal(getAutoStartStatus({ autoStartDir: setupAutoDir, dshHome, profile: 'desktop' }).exists, true);
+    assert.equal(getWatchdogStatus(dshHome).enabled, false);
+    assert.equal(getWatchdogStatus(dshHome).autoStart, false);
+    assert.equal(getWatchdogStatus(dshHome).firstRunNoticePending, false);
+    assert.equal(getWatchdogStatus(dshHome).consentPending, true);
+    assert.equal(getAutoStartStatus({ autoStartDir: setupAutoDir, dshHome, profile: 'desktop' }).exists, false);
 
     const setupSrv = await startSetupUiServer({
       dshHome,
       profile: 'desktop',
       autoStartDir: setupAutoDir,
       openBrowser: false,
-      version: '0.4.8',
+      version: '0.4.9',
     });
     try {
-      const updOff = await (
+      // Gate 1 D2-2: saving from Setup UI while consent is pending must NOT record consent
+      const pendingRes = await fetch(`${setupSrv.url}api/guard-settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Bisect-Token': setupSrv.token },
+        body: JSON.stringify({ enabled: true, autoStart: true }),
+      });
+      assert.equal(pendingRes.status, 409);
+      const pendingBody = await pendingRes.json();
+      assert.equal(pendingBody.error, 'consent_required');
+      assert.equal(getWatchdogStatus(dshHome).consentPending, true);
+      assert.equal(getWatchdogStatus(dshHome).enabled, false);
+      assert.equal(getWatchdogStatus(dshHome).autoStart, false);
+
+      // After explicit consent, setup settings can be saved normally
+      completeFirstRunConsent(dshHome, {
+        accepted: true,
+        enableGuard: false,
+        autoStart: false,
+        profile: 'desktop',
+        autoStartDir: setupAutoDir,
+        allowOsAutoStart: false,
+      });
+      const updOn = await (
         await fetch(`${setupSrv.url}api/guard-settings`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Bisect-Token': setupSrv.token },
           body: JSON.stringify({ enabled: false, autoStart: false }),
         })
       ).json();
-      assert.equal(updOff.guardEnabled, false);
-      assert.equal(updOff.autoStart, false);
-      assert.equal(updOff.autoStartStatus.exists, false);
-      assert.equal(getWatchdogStatus(dshHome).firstRunNoticePending, false);
-
-      const updOn = await (
-        await fetch(`${setupSrv.url}api/guard-settings`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Bisect-Token': setupSrv.token },
-          body: JSON.stringify({ enabled: true, autoStart: true }),
-        })
-      ).json();
-      assert.equal(updOn.guardEnabled, true);
-      assert.equal(updOn.autoStart, true);
-      assert.equal(updOn.autoStartStatus.exists, true);
+      assert.equal(updOn.guardEnabled, false);
+      assert.equal(updOn.autoStart, false);
+      assert.equal(updOn.autoStartStatus.exists, false);
     } finally {
       await setupSrv.close();
     }
 
-    // 5. client.js renders dismissible first-run popover above bottom-left Guard switch when notice is pending
+    // 5. client.js shows an explicit consent dialog (Guard default checked, Auto-Start default unchecked) instead of the old auto-on popover
     const clientCode = fs.readFileSync(path.resolve(process.cwd(), 'client.js'), 'utf8');
-    let zhLoaded = null;
-    let zhComp = null;
-    const mockReact2 = {
-      createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
-      useState: (init) => [
-        {
-          enabled: true,
-          running: true,
-          watchPid: 111,
-          lastError: '',
-          langPreference: 'zh',
-          lang: 'zh',
-          firstRunNoticePending: true,
-          noticeDismissed: false,
-          unreachable: false,
-          loading: false,
-          busy: false,
-        },
-        () => {},
-      ],
-      useEffect: () => {},
-      useCallback: (fn) => fn,
-    };
-    vm.runInNewContext(clientCode, {
-      window: { __ModuleLoader__: { load: (def) => { zhLoaded = def.factory((m) => (m === 'react' ? mockReact2 : {})); } } },
-      navigator: { language: 'zh-CN' },
-      document: { documentElement: { lang: 'zh-CN' }, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
-      fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
-      setInterval,
-      clearInterval,
-    });
-    zhLoaded.apply({
-      slots: {
-        inject: (_n, fn) => fn(),
-        register: (_s, Comp) => { zhComp = Comp; return () => {}; },
-      },
-    });
-    const wrappedTree = zhComp();
-    assert.equal(wrappedTree.type, 'div');
-    const serialized = JSON.stringify(wrappedTree);
-    assert.match(serialized, /已默认开启防崩与开机自启守护/);
-    assert.match(serialized, /去设置/);
-    assert.match(serialized, /知道了/);
+    assert.match(clientCode, /\/api\/dsh-bisect\.consent/);
+    assert.match(clientCode, /开启防崩守护？/);
+    assert.match(clientCode, /暂不开启/);
+    assert.match(clientCode, /启用守护/);
+    assert.match(clientCode, /useState\(true\)[\s\S]*useState\(false\)/);
+    assert.doesNotMatch(clientCode, /已默认开启防崩与开机自启守护/);
 
     // 6. Persistent runWatchdogLoop (exitOnCrash: false) survives multiple crashes & adopts nextTargetPid
     const logsDir = path.join(dshHome, 'electron-userdata', 'logs');
@@ -2808,6 +2812,8 @@ test('v0.4.8 improvements: role/faulty badges, multi-size HiDPI icons, autostart
       target: detectDshProfile({ dshHome, profile: 'desktop' }),
       crash: { reason: 'host_crash_log', crashLogPath: path.join(logsDir, 'crash-2-host.log') },
       watchedPid: 3003,
+      watchedStartedAt: 1234567890,
+      isSameProcessFn: () => true,
       explicitLaunchCmd: 'node -e "process.exit(0)"',
       openBrowser: false,
       terminatePidFn: (pid) => { terminatedPids.push(pid); return true; },
@@ -2846,6 +2852,281 @@ test('v0.4.8 improvements: role/faulty badges, multi-size HiDPI icons, autostart
   }
 });
 
+test('v0.4.9: first-run consent is explicit, persistent, and clears legacy silent auto-start', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-consent-'));
+  try {
+    const dshHome = path.join(tmpRoot, 'dsh-home');
+    const autoStartDir = path.join(tmpRoot, 'autostart');
+    const cliPath = path.join(tmpRoot, 'bin', 'dsh-plugin-bisect.mjs');
+    fs.mkdirSync(path.join(dshHome, 'profiles', 'desktop'), { recursive: true });
+    fs.writeFileSync(path.join(dshHome, 'profiles', 'desktop', 'user-note.txt'), 'keep me', 'utf8');
 
+    // Legacy v0.4.8 state: silently enabled guard + OS auto-start without consent.
+    writeGuardConfig(dshHome, {
+      enabled: true,
+      autoStart: true,
+      firstRunInitialized: true,
+      firstRunNoticePending: true,
+      profile: 'desktop',
+    });
+    const legacyAuto = enableAutoStart({ autoStartDir, dshHome, profile: 'desktop', cliPath });
+    assert.equal(legacyAuto.enabled, true);
+    assert.equal(getAutoStartStatus({ autoStartDir, dshHome, profile: 'desktop' }).exists, true);
 
+    const migrated = initializeFirstRunDefaults(dshHome, {
+      profile: 'desktop',
+      autoStartDir,
+      cliPath,
+      allowOsAutoStart: true,
+    });
+    assert.equal(migrated.initialized, true);
+    assert.equal(migrated.migrated, true);
+    assert.equal(migrated.needsConsent, true);
+    const afterMigrate = getWatchdogStatus(dshHome);
+    assert.equal(afterMigrate.enabled, false);
+    assert.equal(afterMigrate.autoStart, false);
+    assert.equal(afterMigrate.firstRunNoticePending, false);
+    assert.equal(afterMigrate.consentPending, true);
+    assert.equal(getAutoStartStatus({ autoStartDir, dshHome, profile: 'desktop' }).exists, false);
+
+    // Declining is persisted and never prompts again for this consent version.
+    const declined = completeFirstRunConsent(dshHome, {
+      accepted: false,
+      profile: 'desktop',
+      autoStartDir,
+      cliPath,
+      allowOsAutoStart: true,
+    });
+    assert.equal(declined.enabled, false);
+    assert.equal(declined.autoStart, false);
+    assert.equal(declined.consentPending, false);
+    assert.ok(declined.consentAcknowledgedAt);
+    const secondInit = initializeFirstRunDefaults(dshHome, {
+      profile: 'desktop',
+      autoStartDir,
+      cliPath,
+      allowOsAutoStart: true,
+    });
+    assert.equal(secondInit.initialized, false);
+    assert.ok(!secondInit.needsConsent);
+    assert.equal(getAutoStartStatus({ autoStartDir, dshHome, profile: 'desktop' }).exists, false);
+
+    // Accepting with explicit choices persists both guard and auto-start.
+    const accepted = completeFirstRunConsent(dshHome, {
+      accepted: true,
+      enableGuard: true,
+      autoStart: true,
+      profile: 'desktop',
+      autoStartDir,
+      cliPath,
+      allowOsAutoStart: true,
+    });
+    assert.equal(accepted.enabled, true);
+    assert.equal(accepted.autoStart, true);
+    assert.equal(accepted.consentPending, false);
+    assert.equal(getAutoStartStatus({ autoStartDir, dshHome, profile: 'desktop' }).exists, true);
+    assert.equal(fs.readFileSync(path.join(dshHome, 'profiles', 'desktop', 'user-note.txt'), 'utf8'), 'keep me');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.9: host heartbeat detects a healthy same-profile host and marks clean exit', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-hb-'));
+  try {
+    const dshHome = path.join(tmpRoot, 'dsh-home');
+    writeHostHeartbeat(dshHome, { profile: 'desktop', hostPid: process.pid, startedAt: 1000, now: 5000 });
+    assert.equal(isHostHealthy({ dshHome, profile: 'desktop', now: 6000, isAlive: () => true }), true);
+    assert.equal(isHostHealthy({ dshHome, profile: 'web', now: 6000, isAlive: () => true }), false);
+    assert.equal(isHostHealthy({ dshHome, profile: 'desktop', now: 20000, isAlive: () => true }), false);
+    assert.equal(isHostHealthy({ dshHome, profile: 'desktop', now: 6000, isAlive: () => false }), false);
+
+    let cleared = false;
+    const hb = startHostHeartbeat({
+      dshHome,
+      profile: 'desktop',
+      setIntervalFn: () => ({ unref() {} }),
+      clearIntervalFn: () => { cleared = true; },
+    });
+    assert.ok(fs.existsSync(getHostHeartbeatPath(dshHome)));
+    hb.stop();
+    assert.equal(cleared, true);
+    assert.ok(isHostHealthy({ dshHome, profile: 'desktop', now: Date.now(), isAlive: () => true }) === false);
+    const raw = JSON.parse(fs.readFileSync(getHostHeartbeatPath(dshHome), 'utf8'));
+    assert.equal(raw.hostPid, process.pid);
+    assert.ok(raw.exitedAt);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.9: recovery window stays open until host heartbeat is healthy for stable period', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-healthy-'));
+  try {
+    const dshHome = path.join(tmpRoot, 'dsh-home');
+    const profileDir = path.join(dshHome, 'profiles', 'desktop');
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.writeFileSync(path.join(profileDir, 'cordis.patch.yml'), 'plugins: []\n', 'utf8');
+    setGuardEnabled(dshHome, true, { profile: 'desktop' });
+
+    let resolveWait;
+    let forceCloseCount = 0;
+    let fakeNow = 1000;
+    const result = await runCrashRecoveryCycle({
+      target: detectDshProfile({ dshHome, profile: 'desktop' }),
+      crash: { reason: 'host_crash_log' },
+      watchedPid: 0,
+      explicitLaunchCmd: '',
+      openBrowser: false,
+      wakeIntervalMs: 10,
+      uiStaleMs: 100000,
+      nowFn: () => { fakeNow += 1000; return fakeNow; },
+      hostHealthyFn: ({ now }) => now >= 6000,
+      isAlive: () => true,
+      startUiFn: async () => ({
+        url: 'http://127.0.0.1:1/',
+        token: 'tok',
+        openWindow: () => {},
+        isUiAlive: () => true,
+        forceClose: async () => {
+          forceCloseCount += 1;
+          resolveWait({ action: 'auto_closed' });
+        },
+        waitForAction: () => new Promise((resolve) => { resolveWait = resolve; }),
+        close: async () => {},
+      }),
+    });
+    assert.ok(HOST_HEALTHY_STABLE_MS >= 3000);
+    assert.equal(forceCloseCount, 1);
+    assert.equal(result.action, 'auto_closed');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.9: recovery window uses a unique user-data-dir and forceClose lets the page receive autoClosed', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-handshake-'));
+  const tempDir = path.join(tmpRoot, 'temp');
+  fs.mkdirSync(tempDir, { recursive: true });
+  const spec = buildAppWindowSpec('http://127.0.0.1:43210/', {
+    platform: 'win32',
+    existsSync: () => true,
+    env: { ProgramFiles: 'C:\\PF', 'ProgramFiles(x86)': 'C:\\PF86' },
+    tempDir,
+    userDataDir: 'C:\\tmp\\dsh-bisect-ui-window-123-abcd',
+  });
+  assert.ok(spec);
+  assert.equal(spec.userDataDir, 'C:\\tmp\\dsh-bisect-ui-window-123-abcd');
+  assert.ok(spec.args.includes('--user-data-dir=C:\\tmp\\dsh-bisect-ui-window-123-abcd'));
+  assert.ok(spec.args.includes('--app=http://127.0.0.1:43210/'));
+
+  const spawned = [];
+  let childRef = null;
+  const opened = openLocalUrl('http://127.0.0.1:43210/', {
+    spawnFn: (cmd, args) => {
+      spawned.push({ cmd, args });
+      childRef = { pid: 4242, on() {}, unref() {} };
+      return childRef;
+    },
+    platform: 'win32',
+    appWindowSpec: spec,
+    onSpawnChild: (child) => { assert.equal(child.pid, 4242); },
+  });
+  assert.equal(opened, true);
+  assert.equal(spawned[0].cmd, spec.command);
+
+  const ui = await startRecoveryUiServer({ openBrowser: false, onAutoBisect: async () => ({}) });
+  try {
+    const closing = ui.forceClose();
+    const hb = await (await fetch(`${ui.url}api/heartbeat`, {
+      method: 'POST',
+      headers: { 'X-Bisect-Token': ui.token },
+    })).json();
+    assert.equal(hb.ok, true);
+    assert.equal(hb.autoClosed, true);
+    const action = await ui.waitForAction();
+    assert.equal(action.action, 'auto_closed');
+    await closing;
+  } finally {
+    await ui.close().catch(() => {});
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.9: cleanup stops only verified own processes and preserves user files', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-cleanup-'));
+  try {
+    const dshHome = path.join(tmpRoot, 'dsh-home');
+    const profileDir = path.join(dshHome, 'profiles', 'desktop');
+    const tempDir = path.join(tmpRoot, 'temp');
+    const autoStartDir = path.join(tmpRoot, 'autostart');
+    const outDir = path.join(tmpRoot, 'desktop');
+    const cliPath = path.join(tmpRoot, 'bin', 'dsh-plugin-bisect.mjs');
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.mkdirSync(tempDir, { recursive: true });
+    fs.writeFileSync(path.join(profileDir, 'cordis.patch.yml'), 'plugins: []\n', 'utf8');
+    fs.writeFileSync(path.join(profileDir, 'user-notes.md'), 'do not delete', 'utf8');
+    fs.mkdirSync(path.join(tempDir, 'dsh-bisect-old-isolated-home'), { recursive: true });
+    fs.writeFileSync(path.join(tempDir, 'dsh-bisect-old-isolated-home', 'lock.json'), '{}', 'utf8');
+    fs.mkdirSync(path.join(tempDir, 'user-own-folder'), { recursive: true });
+    fs.writeFileSync(path.join(tempDir, 'user-own-folder', 'keep.txt'), 'keep', 'utf8');
+
+    writeGuardConfig(dshHome, { enabled: true, autoStart: true, profile: 'desktop', watchPid: 5001 });
+    enableAutoStart({ autoStartDir, dshHome, profile: 'desktop', cliPath });
+    createGuardLauncher({ dshHome, profile: 'desktop', outDir, cliPath });
+    writeHostHeartbeat(dshHome, { profile: 'desktop', hostPid: process.pid, startedAt: 1, now: Date.now() });
+    fs.writeFileSync(getWatchdogLogPath(dshHome), 'log\n', 'utf8');
+
+    const watchdogCmd = `node ${cliPath} --watch --dsh-home ${dshHome} --profile desktop`;
+    const recoveryCmd =
+      'msedge.exe --app=http://127.0.0.1:5555/ --new-window --user-data-dir=C:/tmp/dsh-bisect-ui-window-1-abcd';
+    const unrelatedCmd = 'msedge.exe --app=http://127.0.0.1:5555/ --user-data-dir=C:/tmp/normal-profile';
+    const processRows = [
+      { ProcessId: 5001, CommandLine: watchdogCmd },
+      { ProcessId: 5002, CommandLine: 'node something-else.js --watch' },
+      { ProcessId: 6001, CommandLine: recoveryCmd },
+      { ProcessId: 6002, CommandLine: unrelatedCmd },
+    ];
+    const killed = [];
+    const spawnSyncFn = (cmd, args) => {
+      const joined = Array.isArray(args) ? args.join(' ') : '';
+      if (joined.includes('Get-CimInstance Win32_Process | Select-Object')) {
+        return { stdout: JSON.stringify(processRows), status: 0 };
+      }
+      if (joined.includes('ProcessId = 5001') && joined.includes('.CommandLine')) {
+        return { stdout: watchdogCmd, status: 0 };
+      }
+      return { stdout: '', status: 0 };
+    };
+
+    const res = runCleanup({
+      dshHome,
+      profile: 'desktop',
+      platform: 'win32',
+      autoStartDir,
+      outDir,
+      cliPath,
+      tempDir,
+      killFn: (pid) => { killed.push(pid); },
+      spawnSyncFn,
+    });
+
+    assert.deepEqual(res.stoppedWatchdogs.map((x) => x.pid), [5001]);
+    assert.ok(res.skippedWatchdogs.some((x) => x.reason === 'unverified_command') === false);
+    assert.deepEqual(res.closedRecoveryWindows.map((x) => x.pid), [6001]);
+    assert.ok(!killed.includes(5002));
+    assert.ok(!killed.includes(6002));
+    assert.ok(res.removedFiles.some((x) => x.path === getHostHeartbeatPath(dshHome) && x.removed));
+    assert.ok(res.removedFiles.some((x) => x.path === getWatchdogLogPath(dshHome) && x.removed));
+    assert.equal(res.guardConfigRemoved, true);
+    assert.ok(!fs.existsSync(getHostHeartbeatPath(dshHome)));
+    assert.equal(fs.existsSync(getAutoStartStatus({ autoStartDir, dshHome, profile: 'desktop' }).filePath), false);
+    assert.ok(!fs.existsSync(path.join(tempDir, 'dsh-bisect-old-isolated-home')));
+    assert.equal(fs.readFileSync(path.join(tempDir, 'user-own-folder', 'keep.txt'), 'utf8'), 'keep');
+    assert.equal(fs.readFileSync(path.join(profileDir, 'user-notes.md'), 'utf8'), 'do not delete');
+    assert.ok(fs.existsSync(path.join(profileDir, 'cordis.patch.yml')));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
 

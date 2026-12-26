@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
 
     const STATUS_ROUTE = '/api/dsh-bisect.status';
     const TOGGLE_ROUTE = '/api/dsh-bisect.toggle';
-    const ACK_NOTICE_ROUTE = '/api/dsh-bisect.ack-notice';
+    const CONSENT_ROUTE = '/api/dsh-bisect.consent';
     const OPEN_SETUP_ROUTE = '/api/dsh-bisect.open-setup';
     const SLOT_NAME = 'sidebar.footer.action';
     const SLOT_KEY = 'dsh-plugin-bisect/guard-switch';
@@ -73,11 +73,15 @@ window.__ModuleLoader__.load({
         langPreference: 'auto',
         lang: '',
         firstRunNoticePending: false,
-        noticeDismissed: false,
+        consentPending: false,
         unreachable: false,
         loading: true,
         busy: false,
       });
+      const [consentDismissed, setConsentDismissed] = useState(false);
+      const [consentGuard, setConsentGuard] = useState(true);
+      const [consentAutoStart, setConsentAutoStart] = useState(false);
+      const [consentSaving, setConsentSaving] = useState(false);
 
       const refresh = useCallback(async () => {
         try {
@@ -101,6 +105,7 @@ window.__ModuleLoader__.load({
             langPreference: data?.langPreference || prev.langPreference || 'auto',
             lang: data?.lang === 'zh' || data?.lang === 'en' ? data.lang : prev.lang,
             firstRunNoticePending: Boolean(data?.firstRunNoticePending),
+            consentPending: Boolean(data?.consentPending),
             unreachable: false,
             loading: false,
           }));
@@ -155,7 +160,11 @@ window.__ModuleLoader__.load({
       }, [refresh]);
 
       const onToggle = useCallback(async () => {
-        if (status.busy) return;
+        if (status.busy || consentSaving) return;
+        if (status.consentPending) {
+          setConsentDismissed(false);
+          return;
+        }
         if (status.unreachable) {
           setStatus((prev) => ({ ...prev, busy: true }));
           await refresh();
@@ -187,6 +196,7 @@ window.__ModuleLoader__.load({
               langPreference: data?.langPreference || prev.langPreference || 'auto',
               lang: data?.lang === 'zh' || data?.lang === 'en' ? data.lang : prev.lang,
               firstRunNoticePending: Boolean(data?.firstRunNoticePending),
+              consentPending: Boolean(data?.consentPending),
               unreachable: false,
               loading: false,
               busy: false,
@@ -208,16 +218,54 @@ window.__ModuleLoader__.load({
             busy: false,
           }));
         }
-      }, [refresh, status.busy, status.enabled, status.loading, status.running, status.unreachable]);
+      }, [refresh, consentSaving, status.busy, status.consentPending, status.enabled, status.loading, status.running, status.unreachable]);
 
-      const onDismissNotice = useCallback(async () => {
-        setStatus((prev) => ({ ...prev, firstRunNoticePending: false, noticeDismissed: true }));
+      const submitConsent = useCallback(async (accepted) => {
+        if (consentSaving) return;
+        setConsentSaving(true);
+        setStatus((prev) => ({ ...prev, busy: true }));
         try {
-          await fetch(ACK_NOTICE_ROUTE, { method: 'POST' });
-        } catch {
-          // ignore offline error
+          const res = await fetch(CONSENT_ROUTE, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              accepted: Boolean(accepted),
+              enableGuard: Boolean(accepted && consentGuard),
+              autoStart: Boolean(accepted && consentGuard && consentAutoStart),
+            }),
+          });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const data = await res.json();
+          setStatus((prev) => ({
+            ...prev,
+            enabled: Boolean(data?.enabled),
+            running: Boolean(data?.running),
+            watchPid: data?.watchPid || null,
+            lastError:
+              typeof data?.spawnError === 'string' && data.spawnError
+                ? data.spawnError
+                : typeof data?.lastError === 'string'
+                  ? data.lastError
+                  : '',
+            langPreference: data?.langPreference || prev.langPreference || 'auto',
+            lang: data?.lang === 'zh' || data?.lang === 'en' ? data.lang : prev.lang,
+            firstRunNoticePending: Boolean(data?.firstRunNoticePending),
+            consentPending: Boolean(data?.consentPending),
+            unreachable: false,
+            loading: false,
+            busy: false,
+          }));
+          if (!data?.consentPending) setConsentDismissed(true);
+        } catch (err) {
+          setStatus((prev) => ({
+            ...prev,
+            lastError: err?.message ? String(err.message) : 'network_error',
+            busy: false,
+          }));
+        } finally {
+          setConsentSaving(false);
         }
-      }, []);
+      }, [consentAutoStart, consentGuard, consentSaving]);
 
       const onOpenSetup = useCallback(async () => {
         setStatus((prev) => ({ ...prev, firstRunNoticePending: false, noticeDismissed: true }));
@@ -351,86 +399,155 @@ window.__ModuleLoader__.load({
         h('span', null, label),
       );
 
-      if (!status.firstRunNoticePending || status.noticeDismissed || status.unreachable) {
+      const showConsent =
+        Boolean(status.consentPending) &&
+        !consentDismissed &&
+        !status.unreachable &&
+        !status.loading;
+      if (!showConsent) {
         return mainBtn;
       }
 
-      const noticeTitle = isEn
-        ? 'Crash Guard & Login Auto-Start Enabled'
-        : '已默认开启防崩与开机自启守护';
-      const noticeDesc = isEn
-        ? 'Crashes will automatically show the recovery tool. You can turn this off anytime in Settings.'
-        : '发生崩溃时会自动弹出修复窗口；如需关闭可随时在设置中关闭。';
-      const btnSettingsLabel = isEn ? 'Settings' : '去设置';
-      const btnGotItLabel = isEn ? 'Got it' : '知道了';
-
-      return h(
+      const consentCheckboxStyle = { display: 'flex', alignItems: 'flex-start', gap: '8px', marginBottom: '10px', cursor: 'pointer' };
+      const consentModal = h(
         'div',
-        { style: { position: 'relative', display: 'inline-flex', alignItems: 'center' } },
-        mainBtn,
+        {
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-label': isEn ? 'Crash Guard consent' : '开启防崩守护',
+          style: {
+            position: 'fixed',
+            inset: 0,
+            zIndex: 2147483000,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            background: 'rgba(15, 23, 42, 0.42)',
+            padding: '16px',
+          },
+        },
         h(
           'div',
           {
-            role: 'dialog',
             style: {
-              position: 'absolute',
-              left: 0,
-              bottom: '36px',
-              width: '248px',
-              padding: '10px 12px',
-              borderRadius: '10px',
+              width: 'min(440px, 100%)',
+              borderRadius: '14px',
               border: '1px solid rgba(148, 163, 184, 0.35)',
               background: '#ffffff',
               color: '#0f172a',
-              boxShadow: '0 10px 28px rgba(15, 23, 42, 0.16)',
-              zIndex: 9999,
-              fontSize: '12px',
-              lineHeight: 1.45,
+              boxShadow: '0 18px 48px rgba(15, 23, 42, 0.28)',
+              padding: '18px 18px 14px',
+              fontSize: '13px',
+              lineHeight: 1.55,
             },
           },
-          h('div', { style: { fontWeight: 600, marginBottom: '4px' } }, noticeTitle),
-          h('div', { style: { color: '#475569', marginBottom: '8px' } }, noticeDesc),
           h(
             'div',
-            { style: { display: 'flex', justifyContent: 'flex-end', gap: '6px' } },
+            { style: { fontWeight: 700, fontSize: '15px', marginBottom: '6px' } },
+            isEn ? 'Enable Crash Guard?' : '开启防崩守护？',
+          ),
+          h(
+            'div',
+            { style: { color: '#475569', marginBottom: '12px' } },
+            isEn
+              ? 'If DSH fails to start, Crash Guard can disable the suspected plugin and open the recovery window. It is opt-in and can be changed at any time from the Guard button or Settings.'
+              : '当 DSH 启动失败时，防崩守护会自动禁用疑似问题插件并弹出修复窗口。需要你明确同意后才会开启，之后可随时在左下角守护按钮或设置中更改。',
+          ),
+          h(
+            'label',
+            { style: consentCheckboxStyle },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(consentGuard),
+              disabled: consentSaving,
+              onChange: (event) => {
+                const next = Boolean(event?.target?.checked);
+                setConsentGuard(next);
+                if (!next) setConsentAutoStart(false);
+              },
+              style: { marginTop: '2px' },
+            }),
+            h(
+              'span',
+              null,
+              h('div', { style: { fontWeight: 600 } }, isEn ? 'Crash Guard' : '防崩守护'),
+              h(
+                'div',
+                { style: { color: '#64748b', fontSize: '12px' } },
+                isEn ? 'Recommended. Detects startup failures and offers one-click recovery.' : '推荐开启。检测启动失败并提供一键修复。',
+              ),
+            ),
+          ),
+          h(
+            'label',
+            { style: { ...consentCheckboxStyle, opacity: consentGuard ? 1 : 0.55 } },
+            h('input', {
+              type: 'checkbox',
+              checked: Boolean(consentGuard && consentAutoStart),
+              disabled: consentSaving || !consentGuard,
+              onChange: (event) => setConsentAutoStart(Boolean(event?.target?.checked)),
+              style: { marginTop: '2px' },
+            }),
+            h(
+              'span',
+              null,
+              h('div', { style: { fontWeight: 600 } }, isEn ? 'Start with system (auto-start)' : '随系统启动（开机自启）'),
+              h(
+                'div',
+                { style: { color: '#64748b', fontSize: '12px' } },
+                isEn ? 'Optional and off by default. Watches DSH after login.' : '可选，默认不勾选。登录系统后自动启动看门狗。',
+              ),
+            ),
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '14px' } },
             h(
               'button',
               {
                 type: 'button',
-                onClick: onOpenSetup,
+                disabled: consentSaving,
+                onClick: () => submitConsent(false),
                 style: {
-                  padding: '4px 8px',
-                  borderRadius: '6px',
+                  padding: '7px 12px',
+                  borderRadius: '8px',
                   border: '1px solid #cbd5e1',
                   background: '#ffffff',
                   color: '#334155',
-                  fontSize: '11.5px',
-                  cursor: 'pointer',
+                  fontSize: '12.5px',
+                  cursor: consentSaving ? 'not-allowed' : 'pointer',
                 },
               },
-              btnSettingsLabel,
+              isEn ? 'Not now' : '暂不开启',
             ),
             h(
               'button',
               {
                 type: 'button',
-                onClick: onDismissNotice,
+                disabled: consentSaving,
+                onClick: () => submitConsent(true),
                 style: {
-                  padding: '4px 9px',
-                  borderRadius: '6px',
+                  padding: '7px 14px',
+                  borderRadius: '8px',
                   border: 'none',
                   background: '#0f172a',
                   color: '#ffffff',
-                  fontSize: '11.5px',
+                  fontSize: '12.5px',
                   fontWeight: 500,
-                  cursor: 'pointer',
+                  cursor: consentSaving ? 'not-allowed' : 'pointer',
                 },
               },
-              btnGotItLabel,
+              consentSaving
+                ? isEn ? 'Saving…' : '保存中…'
+                : isEn
+                  ? consentGuard ? 'Enable Guard' : 'Save choice'
+                  : consentGuard ? '启用守护' : '保存选择',
             ),
           ),
         ),
       );
+
+      return h(React.Fragment, null, mainBtn, consentModal);
     }
 
     return {

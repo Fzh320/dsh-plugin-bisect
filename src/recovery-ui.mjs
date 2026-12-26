@@ -5,7 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import zlib from 'node:zlib';
-import { resolveUserLanguage } from './watchdog.mjs';
+import {
+  getProcessStartTimeMs,
+  isSameProcess,
+  resolveUserLanguage,
+  terminatePidCleanly,
+} from './watchdog.mjs';
 
 export const APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="shieldBg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient></defs><rect x="1" y="1" width="30" height="30" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/><path d="M16 5.2L25 8.9V15.8C25 21.3 21.2 25.8 16 27.2C10.8 25.8 7 21.3 7 15.8V8.9L16 5.2Z" fill="url(#shieldBg)"/><path d="M11.6 16.2L14.6 19.2L20.6 12.9" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
@@ -215,6 +220,7 @@ export function buildAppWindowSpec(
     existsSync = fs.existsSync,
     env = process.env,
     tempDir = os.tmpdir(),
+    userDataDir,
     width = 600,
     height = 500,
     x,
@@ -279,7 +285,7 @@ export function buildAppWindowSpec(
   });
   if (!found) return null;
 
-  const userDataDir = path.join(tempDir, 'dsh-bisect-ui-window');
+  const resolvedUserDataDir = userDataDir || path.join(tempDir, 'dsh-bisect-ui-window');
   const args = [
     `--app=${safeUrl}`,
     `--window-size=${width},${height}`,
@@ -289,7 +295,7 @@ export function buildAppWindowSpec(
   }
   args.push(
     '--new-window',
-    `--user-data-dir=${userDataDir}`,
+    `--user-data-dir=${resolvedUserDataDir}`,
     '--no-first-run',
     '--no-default-browser-check',
   );
@@ -297,6 +303,7 @@ export function buildAppWindowSpec(
     browser: found.browser,
     command: found.bin,
     args,
+    userDataDir: resolvedUserDataDir,
   };
 }
 
@@ -334,6 +341,7 @@ export function openLocalUrl(
     appWindowSpec,
     windowWidth,
     windowHeight,
+    userDataDir,
     onSpawnChild,
   } = {},
 ) {
@@ -349,6 +357,7 @@ export function openLocalUrl(
           ? appWindowSpec
           : buildAppWindowSpec(safeUrl, {
               platform,
+              ...(userDataDir ? { userDataDir } : {}),
               ...(Number.isInteger(windowWidth) && windowWidth > 0 ? { width: windowWidth } : {}),
               ...(Number.isInteger(windowHeight) && windowHeight > 0 ? { height: windowHeight } : {}),
             });
@@ -1482,7 +1491,7 @@ export function renderRecoveryDialogHtml({
             }
           }
         } catch {}
-      }, 2000);
+      }, 1000);
     }
 
     render();
@@ -1530,6 +1539,28 @@ export async function startRecoveryUiServer({
   let resolveAction;
   let actionSettled = false;
   let lastHeartbeatAt = Date.now();
+  let forceClosePromise = null;
+  const trackedAppWindows = [];
+  const windowUserDataDir = path.join(
+    os.tmpdir(),
+    `dsh-bisect-ui-window-${process.pid}-${token.slice(0, 8)}`,
+  );
+  const closeTrackedAppWindows = () => {
+    for (const item of trackedAppWindows) {
+      try {
+        if (!item?.pid) continue;
+        if (
+          Number.isFinite(item.startedAt) &&
+          !isSameProcess(item.pid, item.startedAt)
+        ) {
+          continue;
+        }
+        terminatePidCleanly(item.pid);
+      } catch {
+        // ignore
+      }
+    }
+  };
   const actionPromise = new Promise((resolve) => {
     resolveAction = (payload) => {
       if (actionSettled) return;
@@ -1773,7 +1804,18 @@ export async function startRecoveryUiServer({
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const addr = server.address();
   const url = `http://127.0.0.1:${addr.port}/`;
-  const openWindow = () => openLocalUrl(url, { windowWidth: 600, windowHeight: 500 });
+  const openWindow = () =>
+    openLocalUrl(url, {
+      windowWidth: 600,
+      windowHeight: 500,
+      userDataDir: windowUserDataDir,
+      onSpawnChild: (child) => {
+        const pid = Number.isInteger(child?.pid) ? child.pid : 0;
+        if (!pid) return;
+        const startedAt = getProcessStartTimeMs(pid, { platform: process.platform });
+        trackedAppWindows.push({ pid, startedAt: Number.isFinite(startedAt) ? startedAt : null });
+      },
+    });
 
   if (openBrowser) {
     openWindow();
@@ -1788,12 +1830,27 @@ export async function startRecoveryUiServer({
     isSettled: () => actionSettled,
     getState: () => ({ ...state }),
     waitForAction: () => actionPromise,
-    forceClose: () =>
-      new Promise((resolve) => {
-        state.phase = 'auto_closed';
-        resolveAction({ action: 'auto_closed', state: { ...state } });
-        server.close(() => resolve());
-      }),
+    isClosing: () => Boolean(forceClosePromise),
+    forceClose: () => {
+      if (forceClosePromise) return forceClosePromise;
+      state.phase = 'auto_closed';
+      forceClosePromise = new Promise((resolve) => {
+        // Give the page a short window to receive autoClosed via heartbeat and close
+        // itself. Only after that grace period terminate our own Chromium --app child
+        // (verified by PID start time) — never kill unrelated browser processes.
+        const handshakeMs = 2600;
+        const startedAt = Date.now();
+        const timer = setInterval(() => {
+          if (Date.now() - startedAt < handshakeMs) return;
+          clearInterval(timer);
+          closeTrackedAppWindows();
+          resolveAction({ action: 'auto_closed', state: { ...state } });
+          server.close(() => resolve());
+        }, 200);
+        if (typeof timer.unref === 'function') timer.unref();
+      });
+      return forceClosePromise;
+    },
     close: () =>
       new Promise((resolve) => {
         resolveAction({ action: 'closed', state: { ...state } });

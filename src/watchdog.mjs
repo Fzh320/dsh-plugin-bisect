@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { enableAutoStart } from './launcher.mjs';
+import { disableAutoStart, enableAutoStart } from './launcher.mjs';
 import { parseCordisPatch } from './patch-parser.mjs';
 
 const DEFAULT_CLI_PATH = path.resolve(
@@ -15,10 +15,24 @@ const DEFAULT_CLI_PATH = path.resolve(
 
 const GUARD_CONFIG_FILENAME = 'bisect-guard.json';
 const WATCHDOG_LOG_FILENAME = 'bisect-watchdog.log';
+const HOST_HEARTBEAT_FILENAME = 'bisect-host.json';
 const MAX_WATCHDOG_LOG_BYTES = 64 * 1024;
+
+/** Version of the first-run consent flow. Bump to re-ask after a policy change. */
+export const CONSENT_VERSION = 1;
+/** A host heartbeat older than this is considered stale. */
+export const HOST_HEARTBEAT_STALE_MS = 6000;
+/** How often the in-process host heartbeat is refreshed while a profile is running. */
+export const HOST_HEARTBEAT_INTERVAL_MS = 1200;
+/** Consecutive healthy heartbeat time required before auto-closing a recovery window. */
+export const HOST_HEALTHY_STABLE_MS = 4000;
 
 export function getGuardConfigPath(dshHome) {
   return path.join(dshHome, GUARD_CONFIG_FILENAME);
+}
+
+export function getHostHeartbeatPath(dshHome) {
+  return path.join(dshHome, HOST_HEARTBEAT_FILENAME);
 }
 
 export function getWatchdogLogPath(dshHome) {
@@ -129,10 +143,15 @@ export function readGuardConfig(dshHome) {
     autoStart: false,
     firstRunInitialized: false,
     firstRunNoticePending: false,
+    consentVersion: 0,
+    consentPending: false,
+    consentAcknowledgedAt: null,
     profile: 'web',
     langPreference: 'auto',
     watchPid: null,
+    watchStartedAt: null,
     targetPid: null,
+    targetStartedAt: null,
     lastError: '',
     lastErrorAt: null,
     updatedAt: null,
@@ -147,10 +166,22 @@ export function readGuardConfig(dshHome) {
       autoStart: Boolean(raw?.autoStart),
       firstRunInitialized: Boolean(raw?.firstRunInitialized),
       firstRunNoticePending: Boolean(raw?.firstRunNoticePending),
+      consentVersion: Number.isInteger(raw?.consentVersion) && raw.consentVersion > 0 ? raw.consentVersion : 0,
+      consentPending: Boolean(raw?.consentPending),
+      consentAcknowledgedAt:
+        typeof raw?.consentAcknowledgedAt === 'string' ? raw.consentAcknowledgedAt : null,
       profile: typeof raw?.profile === 'string' && raw.profile ? raw.profile : 'web',
       langPreference: normalizeLangPreference(raw?.langPreference),
       watchPid: Number.isInteger(raw?.watchPid) && raw.watchPid > 0 ? raw.watchPid : null,
+      watchStartedAt:
+        Number.isFinite(raw?.watchStartedAt) && raw.watchStartedAt > 0
+          ? Math.round(raw.watchStartedAt)
+          : null,
       targetPid: Number.isInteger(raw?.targetPid) && raw.targetPid > 0 ? raw.targetPid : null,
+      targetStartedAt:
+        Number.isFinite(raw?.targetStartedAt) && raw.targetStartedAt > 0
+          ? Math.round(raw.targetStartedAt)
+          : null,
       lastError: typeof raw?.lastError === 'string' ? raw.lastError : '',
       lastErrorAt: typeof raw?.lastErrorAt === 'string' ? raw.lastErrorAt : null,
       updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : null,
@@ -171,8 +202,28 @@ export function writeGuardConfig(dshHome, patch = {}) {
     updatedAt: new Date().toISOString(),
   };
   fs.mkdirSync(dshHome, { recursive: true });
-  fs.writeFileSync(getGuardConfigPath(dshHome), `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  const filePath = getGuardConfigPath(dshHome);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  try {
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    try { fs.unlinkSync(filePath); } catch {}
+    fs.renameSync(tmpPath, filePath);
+  }
   return next;
+}
+
+function writeJsonAtomic(filePath, value) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  try {
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    try { fs.unlinkSync(filePath); } catch {}
+    fs.renameSync(tmpPath, filePath);
+  }
 }
 
 export function isPidAlive(pid) {
@@ -183,6 +234,191 @@ export function isPidAlive(pid) {
   } catch (err) {
     return err?.code === 'EPERM';
   }
+}
+
+function parseStartTimeOutput(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Best-effort process start time (ms since epoch). Used only to make sure a
+ * recorded PID still belongs to the process we started before terminating it.
+ * Returns null when the identity cannot be established (callers must fail safe).
+ */
+export function getProcessStartTimeMs(
+  pid,
+  { platform = process.platform, spawnSyncFn = spawnSync } = {},
+) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    if (platform === 'win32') {
+      const res = spawnSyncFn(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).StartTime.ToUniversalTime().ToString('o')`,
+        ],
+        { encoding: 'utf8', timeout: 3000, windowsHide: true },
+      );
+      return parseStartTimeOutput(res?.stdout);
+    }
+    const res = spawnSyncFn('ps', ['-p', String(pid), '-o', 'lstart='], {
+      encoding: 'utf8',
+      timeout: 3000,
+      env: { ...process.env, LC_ALL: 'C' },
+    });
+    const parsed = parseStartTimeOutput(res?.stdout);
+    if (parsed) return parsed;
+    if (platform === 'linux') {
+      try {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const close = stat.lastIndexOf(')');
+        const fields = stat.slice(close + 2).split(' ');
+        const startTicks = Number(fields[19]);
+        const btimeMatch = /^btime\s+(\d+)/m.exec(fs.readFileSync('/proc/stat', 'utf8'));
+        const ticks = 100;
+        if (Number.isFinite(startTicks) && btimeMatch) {
+          return Number(btimeMatch[1]) * 1000 + Math.round((startTicks / ticks) * 1000);
+        }
+      } catch {}
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isSameProcess(
+  pid,
+  expectedStartTimeMs,
+  {
+    toleranceMs = 3000,
+    queryStartTimeFn = getProcessStartTimeMs,
+    isAliveFn = isPidAlive,
+  } = {},
+) {
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(expectedStartTimeMs)) return false;
+  if (!isAliveFn(pid)) return false;
+  const actual = queryStartTimeFn(pid);
+  if (!Number.isFinite(actual)) return false;
+  return Math.abs(actual - expectedStartTimeMs) <= toleranceMs;
+}
+
+/**
+ * Cross-process heartbeat written by each running DSH host. A recovery UI uses it
+ * to detect that the same profile has come back healthy (not just a new PID).
+ */
+export function readHostHeartbeat(dshHome) {
+  if (!dshHome) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(getHostHeartbeatPath(dshHome), 'utf8'));
+    const hostPid = Number.isInteger(raw?.hostPid) && raw.hostPid > 0 ? raw.hostPid : null;
+    const heartbeatAt = Number.isFinite(raw?.heartbeatAt) ? raw.heartbeatAt : null;
+    if (!hostPid || !heartbeatAt) return null;
+    return {
+      profile: typeof raw?.profile === 'string' && raw.profile ? raw.profile : 'web',
+      hostPid,
+      startedAt: Number.isFinite(raw?.startedAt) ? raw.startedAt : null,
+      heartbeatAt,
+      exitedAt: typeof raw?.exitedAt === 'string' ? raw.exitedAt : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeHostHeartbeat(
+  dshHome,
+  { profile = 'web', hostPid = process.pid, startedAt, exitedAt = null, now = Date.now() } = {},
+) {
+  if (!dshHome) return null;
+  const prev = readHostHeartbeat(dshHome);
+  const resolvedStartedAt =
+    Number.isFinite(startedAt)
+      ? startedAt
+      : prev && prev.hostPid === hostPid && Number.isFinite(prev.startedAt)
+        ? prev.startedAt
+        : now;
+  const payload = {
+    profile: profile || prev?.profile || 'web',
+    hostPid,
+    startedAt: resolvedStartedAt,
+    heartbeatAt: now,
+    exitedAt,
+  };
+  writeJsonAtomic(getHostHeartbeatPath(dshHome), payload);
+  return payload;
+}
+
+export function markHostExited(
+  dshHome,
+  { profile = 'web', hostPid = process.pid, now = Date.now() } = {},
+) {
+  if (!dshHome) return null;
+  const prev = readHostHeartbeat(dshHome);
+  if (!prev || prev.hostPid !== hostPid) return prev;
+  return writeHostHeartbeat(dshHome, {
+    profile: profile || prev.profile,
+    hostPid,
+    startedAt: prev.startedAt ?? now,
+    exitedAt: new Date(now).toISOString(),
+    now,
+  });
+}
+
+export function isHostHealthy({
+  dshHome,
+  profile = 'web',
+  now = Date.now(),
+  staleMs = HOST_HEARTBEAT_STALE_MS,
+  isAlive = isPidAlive,
+  heartbeat,
+} = {}) {
+  const hb = heartbeat !== undefined ? heartbeat : readHostHeartbeat(dshHome);
+  if (!hb || hb.exitedAt) return false;
+  if (profile && hb.profile && hb.profile !== profile) return false;
+  if (!Number.isFinite(hb.heartbeatAt) || now - hb.heartbeatAt > staleMs) return false;
+  if (now - hb.heartbeatAt < -staleMs) return false;
+  if (!isAlive(hb.hostPid)) return false;
+  return true;
+}
+
+export function startHostHeartbeat({
+  dshHome,
+  profile = 'web',
+  intervalMs = HOST_HEARTBEAT_INTERVAL_MS,
+  now = Date.now,
+  setIntervalFn = setInterval,
+  clearIntervalFn = clearInterval,
+} = {}) {
+  if (!dshHome) return { tick() { return null; }, stop() {} };
+  let stopped = false;
+  const startedAt = now() - Math.round(process.uptime() * 1000);
+  const tick = () => {
+    if (stopped) return null;
+    try {
+      return writeHostHeartbeat(dshHome, { profile, hostPid: process.pid, startedAt, now: now() });
+    } catch {
+      return null;
+    }
+  };
+  tick();
+  const timer = setIntervalFn(tick, intervalMs);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  return {
+    tick,
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      clearIntervalFn(timer);
+      try { markHostExited(dshHome, { profile, hostPid: process.pid }); } catch {}
+    },
+  };
 }
 
 export function recordWatchdogError(dshHome, error) {
@@ -204,6 +440,10 @@ export function getWatchdogStatus(dshHome) {
     autoStart: Boolean(cfg.autoStart),
     firstRunInitialized: Boolean(cfg.firstRunInitialized),
     firstRunNoticePending: Boolean(cfg.firstRunNoticePending),
+    consentPending: Boolean(cfg.consentPending),
+    consentVersion: cfg.consentVersion,
+    consentAcknowledgedAt: cfg.consentAcknowledgedAt,
+    hostHealthy: isHostHealthy({ dshHome, profile: cfg.profile }),
     running,
     watchPid: running ? cfg.watchPid : null,
     targetPid: running ? cfg.targetPid : null,
@@ -218,6 +458,74 @@ export function getWatchdogStatus(dshHome) {
   };
 }
 
+/** Reads a process command line for identity verification; '' when unavailable. */
+function queryProcessCommandLine(pid, { platform = process.platform, spawnSyncFn = spawnSync } = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) return '';
+  try {
+    if (platform === 'win32') {
+      const res = spawnSyncFn(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}" -ErrorAction SilentlyContinue).CommandLine`,
+        ],
+        { encoding: 'utf8', timeout: 4000, windowsHide: true },
+      );
+      return String(res?.stdout || '').trim();
+    }
+    const res = spawnSyncFn('ps', ['-p', String(pid), '-o', 'command='], {
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    return String(res?.stdout || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * True only when the PID still runs this package's watchdog loop for the same
+ * profile/DSH home. Used before terminating a recorded watchdog PID so a reused
+ * PID belonging to an unrelated process is never killed.
+ */
+export function isOwnWatchdogProcess(
+  pid,
+  { dshHome = '', profile = '', platform = process.platform, spawnSyncFn = spawnSync } = {},
+) {
+  const text = queryProcessCommandLine(pid, { platform, spawnSyncFn }).toLowerCase();
+  if (!text) return false;
+  if (!text.includes('dsh-plugin-bisect') || !text.includes('--watch')) return false;
+  if (dshHome && !text.includes(String(dshHome).toLowerCase())) return false;
+  if (profile && !text.includes(String(profile).toLowerCase())) return false;
+  return true;
+}
+
+export function terminateOwnWatchdog(
+  pid,
+  {
+    dshHome = '',
+    profile = '',
+    platform = process.platform,
+    spawnSyncFn = spawnSync,
+    isOwnWatchdogFn = isOwnWatchdogProcess,
+  } = {},
+) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || !isPidAlive(pid)) return false;
+  if (!isOwnWatchdogFn(pid, { dshHome, profile, platform, spawnSyncFn })) return false;
+  try {
+    return terminatePidCleanly(pid, { platform });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * First-run initialization. Never enables the guard or registers login auto-start
+ * before the user has explicitly consented. Existing v0.4.8 installs that silently
+ * enabled auto-start are migrated back to the safe default and asked once.
+ */
 export function initializeFirstRunDefaults(
   dshHome,
   {
@@ -226,39 +534,129 @@ export function initializeFirstRunDefaults(
     autoStartDir = '',
     cliPath = DEFAULT_CLI_PATH,
     enableAutoStartFn = enableAutoStart,
+    disableAutoStartFn = disableAutoStart,
     allowOsAutoStart = true,
+    platform = process.platform,
   } = {},
 ) {
   const prev = readGuardConfig(dshHome);
-  if (prev.firstRunInitialized) {
-    return { initialized: false, cfg: prev, autoStartResult: null };
+  const legacySilentAutoStart = Boolean(
+    prev.firstRunInitialized &&
+      !(Number.isFinite(prev.consentVersion) && prev.consentVersion >= CONSENT_VERSION),
+  );
+  if (prev.firstRunInitialized && !legacySilentAutoStart) {
+    return { initialized: false, cfg: prev, autoStartResult: null, migrated: false };
+  }
+  let autoStartResult = null;
+  if (legacySilentAutoStart) {
+    if (allowOsAutoStart) {
+      try {
+        autoStartResult = disableAutoStartFn({
+          platform,
+          ...(autoStartDir ? { autoStartDir } : {}),
+          dshHome,
+          profile: prev.profile || profile || 'web',
+          cliPath,
+        });
+      } catch (err) {
+        appendWatchdogLog(dshHome, `WARN: removing legacy auto-start failed: ${err?.message || String(err)}`);
+      }
+    }
+    terminateOwnWatchdog(prev.watchPid, { dshHome, profile: prev.profile || profile || 'web', platform });
   }
   const cfg = writeGuardConfig(dshHome, {
-    enabled: true,
-    autoStart: true,
+    enabled: false,
+    autoStart: false,
     firstRunInitialized: true,
-    firstRunNoticePending: true,
+    firstRunNoticePending: false,
+    consentVersion: CONSENT_VERSION,
+    consentPending: true,
+    consentAcknowledgedAt: null,
     profile: profile || prev.profile || 'web',
+    watchPid: null,
+    targetPid: null,
+    targetStartedAt: null,
   });
-  let autoStartResult = null;
-  if (allowOsAutoStart) {
-    try {
-      autoStartResult = enableAutoStartFn({
-        dshHome,
-        profile: cfg.profile,
-        cliPath,
-        lang,
-        ...(autoStartDir ? { autoStartDir } : {}),
-      });
-    } catch (err) {
-      appendWatchdogLog(dshHome, `WARN: auto-start registration skipped: ${err?.message || String(err)}`);
-    }
+  if (legacySilentAutoStart) {
+    appendWatchdogLog(dshHome, 'INFO: migrated legacy silent auto-start; consent requested once');
   }
-  return { initialized: true, cfg, autoStartResult };
+  return {
+    initialized: true,
+    migrated: legacySilentAutoStart,
+    needsConsent: true,
+    cfg,
+    autoStartResult,
+  };
 }
 
 export function ackFirstRunNotice(dshHome) {
   return writeGuardConfig(dshHome, { firstRunNoticePending: false });
+}
+
+/**
+ * Persists the user's explicit first-run consent choice. Accepting saves the
+ * selected guard/auto-start options; declining persists a refusal so the prompt
+ * is never shown again for this consent version.
+ */
+export function completeFirstRunConsent(
+  dshHome,
+  {
+    accepted = false,
+    enableGuard = false,
+    autoStart = false,
+    profile = 'web',
+    lang = 'auto',
+    autoStartDir = '',
+    cliPath = DEFAULT_CLI_PATH,
+    platform = process.platform,
+    allowOsAutoStart = true,
+    enableAutoStartFn = enableAutoStart,
+    disableAutoStartFn = disableAutoStart,
+    setGuardEnabledFn = setGuardEnabled,
+  } = {},
+) {
+  const prev = readGuardConfig(dshHome);
+  const targetProfile = profile || prev.profile || 'web';
+  const wantGuard = Boolean(accepted && enableGuard);
+  const wantAutoStart = Boolean(accepted && autoStart && wantGuard);
+  if (allowOsAutoStart) {
+    try {
+      if (wantAutoStart) {
+        enableAutoStartFn({
+          platform,
+          ...(autoStartDir ? { autoStartDir } : {}),
+          dshHome,
+          profile: targetProfile,
+          cliPath,
+          lang,
+        });
+      } else {
+        disableAutoStartFn({
+          platform,
+          ...(autoStartDir ? { autoStartDir } : {}),
+          dshHome,
+          profile: targetProfile,
+          cliPath,
+        });
+      }
+    } catch (err) {
+      appendWatchdogLog(dshHome, `WARN: auto-start update failed: ${err?.message || String(err)}`);
+    }
+  }
+  try {
+    setGuardEnabledFn(dshHome, wantGuard, { profile: targetProfile });
+  } catch {}
+  return writeGuardConfig(dshHome, {
+    enabled: wantGuard,
+    autoStart: wantAutoStart,
+    firstRunInitialized: true,
+    firstRunNoticePending: false,
+    consentVersion: CONSENT_VERSION,
+    consentPending: false,
+    consentAcknowledgedAt: new Date().toISOString(),
+    profile: targetProfile,
+    ...(wantGuard ? {} : { watchPid: null, targetPid: null, targetStartedAt: null }),
+  });
 }
 
 export function terminatePidCleanly(
@@ -296,15 +694,11 @@ export function terminatePidCleanly(
  * Enables or disables the single-scheme bottom-left Guard preference.
  * Disabling stops any running detached watchdog cleanly.
  */
-export function setGuardEnabled(dshHome, enabled, { profile = 'web' } = {}) {
+export function setGuardEnabled(dshHome, enabled, { profile = 'web', platform = process.platform } = {}) {
   const prev = readGuardConfig(dshHome);
   const nextEnabled = Boolean(enabled);
-  if (!nextEnabled && prev.watchPid && prev.watchPid !== process.pid && isPidAlive(prev.watchPid)) {
-    try {
-      process.kill(prev.watchPid, 'SIGTERM');
-    } catch {
-      // ignore if process exited in the meantime
-    }
+  if (!nextEnabled && prev.watchPid) {
+    terminateOwnWatchdog(prev.watchPid, { dshHome, profile: prev.profile || profile, platform });
   }
   const saved = writeGuardConfig(dshHome, {
     enabled: nextEnabled,
@@ -373,6 +767,9 @@ export function spawnWatchdogSidecar({
   launchCmd = '',
   forceEnable = false,
   spawnFn = spawn,
+  platform = process.platform,
+  targetStartedAt,
+  isOwnWatchdogFn = isOwnWatchdogProcess,
 } = {}) {
   let cfg = readGuardConfig(dshHome);
   if (forceEnable && !cfg.enabled) {
@@ -387,12 +784,20 @@ export function spawnWatchdogSidecar({
     if (cfg.targetPid === targetPid && targetPid > 0) {
       return { spawned: false, reason: 'already_running', watchPid: cfg.watchPid };
     }
-    try {
-      process.kill(cfg.watchPid, 'SIGTERM');
-    } catch {
-      // ignore
-    }
+    terminateOwnWatchdog(cfg.watchPid, {
+      dshHome,
+      profile: cfg.profile || profile,
+      platform,
+      isOwnWatchdogFn,
+    });
   }
+
+  const resolvedTargetStartedAt =
+    Number.isFinite(targetStartedAt)
+      ? Math.round(targetStartedAt)
+      : targetPid === process.pid
+        ? Date.now() - Math.round(process.uptime() * 1000)
+        : getProcessStartTimeMs(targetPid, { platform });
 
   const args = [
     cliPath,
@@ -408,6 +813,9 @@ export function spawnWatchdogSidecar({
   ];
   if (launchCmd) {
     args.push('--launch-cmd', launchCmd);
+  }
+  if (Number.isFinite(resolvedTargetStartedAt)) {
+    args.push('--pid-started-at', String(resolvedTargetStartedAt));
   }
 
   let child;
@@ -440,7 +848,9 @@ export function spawnWatchdogSidecar({
     enabled: true,
     profile: profile || cfg.profile || 'web',
     watchPid: child.pid || null,
+    watchStartedAt: Date.now(),
     targetPid,
+    targetStartedAt: Number.isFinite(resolvedTargetStartedAt) ? resolvedTargetStartedAt : null,
     lastError: '',
     lastErrorAt: null,
   });
@@ -517,8 +927,10 @@ export async function runWatchdogLoop({
   sleep = defaultSleep,
   now = () => Date.now(),
   onCrashDetected,
+  targetStartedAt = null,
 } = {}) {
   let sessionStartMs = now();
+  let currentTargetStartedAt = Number.isFinite(targetStartedAt) ? targetStartedAt : null;
   const profileDir = path.join(dshHome, 'profiles', profile);
   const patchPath = path.join(profileDir, 'cordis.patch.yml');
 
@@ -601,7 +1013,12 @@ export async function runWatchdogLoop({
   const handleCrash = async (crash) => {
     let handlerOutcome = null;
     if (typeof onCrashDetected === 'function') {
-      handlerOutcome = await onCrashDetected(crash, { targetPid: effectiveTargetPid });
+      handlerOutcome = await onCrashDetected(crash, {
+        targetPid: effectiveTargetPid,
+        targetStartedAt: currentTargetStartedAt,
+        dshHome,
+        profile,
+      });
     }
     markCrashHandled(crash);
     if (exitOnCrash) {
@@ -609,13 +1026,34 @@ export async function runWatchdogLoop({
     }
     if (handlerOutcome && Number.isInteger(handlerOutcome.nextTargetPid) && handlerOutcome.nextTargetPid > 0) {
       effectiveTargetPid = handlerOutcome.nextTargetPid;
+      currentTargetStartedAt = Number.isFinite(handlerOutcome.nextTargetStartedAt)
+        ? handlerOutcome.nextTargetStartedAt
+        : null;
       sessionStartMs = now();
       sessionHadPlugins = checkHasActivePlugins();
-      writeGuardConfig(dshHome, { targetPid: effectiveTargetPid });
+      writeGuardConfig(dshHome, {
+        targetPid: effectiveTargetPid,
+        targetStartedAt: currentTargetStartedAt,
+      });
     } else if (handlerOutcome?.action === 'restored' || handlerOutcome?.action === 'applied') {
       sessionHadPlugins = checkHasActivePlugins();
     }
     return { exitResult: null };
+  };
+
+  const adoptHostHeartbeat = () => {
+    if (!daemonMode) return;
+    const hb = readHostHeartbeat(dshHome);
+    if (!hb || hb.exitedAt || !Number.isInteger(hb.hostPid) || hb.hostPid <= 0) return;
+    if (hb.profile && profile && hb.profile !== profile) return;
+    if (!isAlive(hb.hostPid)) return;
+    if (hb.hostPid === effectiveTargetPid) return;
+    effectiveTargetPid = hb.hostPid;
+    currentTargetStartedAt = Number.isFinite(hb.startedAt) ? hb.startedAt : null;
+    writeGuardConfig(dshHome, {
+      targetPid: effectiveTargetPid,
+      targetStartedAt: currentTargetStartedAt,
+    });
   };
 
   let iterations = 0;
@@ -625,6 +1063,8 @@ export async function runWatchdogLoop({
     if (!cfg.enabled) {
       return { reason: 'guard_disabled' };
     }
+
+    adoptHostHeartbeat();
 
     const sessionWatcherAlive = Boolean(cfg.watchPid && cfg.watchPid !== process.pid && isAlive(cfg.watchPid));
     if (daemonMode) {

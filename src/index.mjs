@@ -61,25 +61,35 @@ export {
 } from './setup-ui.mjs';
 
 export {
+  HOST_HEALTHY_STABLE_MS,
   ackFirstRunNotice,
   appendWatchdogLog,
+  completeFirstRunConsent,
   getGuardConfigPath,
+  getHostHeartbeatPath,
   getWatchdogLogPath,
   getWatchdogStatus,
   initializeFirstRunDefaults,
+  isHostHealthy,
   isPidAlive,
+  markHostExited,
   listHostCrashLogFiles,
   normalizeLangPreference,
   readGuardConfig,
+  readHostHeartbeat,
   recordWatchdogError,
   resolveCrashLogDirs,
   resolveUserLanguage,
   runWatchdogLoop,
   setGuardEnabled,
   spawnWatchdogSidecar,
+  startHostHeartbeat,
   terminatePidCleanly,
   writeGuardConfig,
+  writeHostHeartbeat,
 } from './watchdog.mjs';
+
+export { runCleanup } from './cleanup.mjs';
 
 export {
   buildUiPluginList,

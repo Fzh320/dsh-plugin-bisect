@@ -26,6 +26,7 @@ import {
   setGuardEnabled,
   writeGuardConfig,
 } from './watchdog.mjs';
+import { runCleanup } from './cleanup.mjs';
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -408,14 +409,16 @@ export function renderSetupDialogHtml({
       cmdLabel: 'DSH 启动命令或程序路径',
       outLabel: '保存位置（默认桌面）',
       uiToggle: '崩溃时弹出修复窗口',
-      guardEnableToggle: '启用并行防崩守护（默认开启，可随时关闭）',
-      autoStartToggle: '开机自动启动后台守护',
-      autoStartHint: '说明：首次安装已默认为您开启防崩守护与开机自启（仅轻量后台监控日志），您随时可在此取消勾选关闭。',
+      guardEnableToggle: '启用并行防崩守护（默认关闭，需手动开启）',
+      autoStartToggle: '随系统启动后台守护（可选，默认不勾选）',
+      autoStartHint: '说明：防崩守护默认关闭，首次开启前会先征求你的同意；开机自启默认不勾选。保存后可随时在此更改。',
+      consentRequired: '请先在主界面完成首次防崩守护同意弹窗，再修改此处的守护设置。',
       targetPrefix: '目标路径：',
       btnCreate: '创建 / 更新入口',
       btnRemove: '移除入口',
       btnRestore: '恢复备份',
       btnTestPopup: '预览弹窗',
+      btnCleanup: '一键清理',
       btnClose: '完成',
       closedTitle: '设置已关闭',
       closedSub: '你可以关闭此窗口。',
@@ -437,14 +440,16 @@ export function renderSetupDialogHtml({
       cmdLabel: 'DSH command or executable path',
       outLabel: 'Save folder (defaults to Desktop)',
       uiToggle: 'Show recovery window when a crash happens',
-      guardEnableToggle: 'Enable parallel Crash Guard (on by default, toggle off anytime)',
-      autoStartToggle: 'Start Crash Guard automatically on login',
-      autoStartHint: 'Note: Crash Guard & login auto-start are enabled on first use so crashes are caught automatically. Uncheck anytime to disable.',
+      guardEnableToggle: 'Enable parallel Crash Guard (off by default, opt-in)',
+      autoStartToggle: 'Start Crash Guard automatically on login (optional, unchecked by default)',
+      autoStartHint: 'Note: Crash Guard is off by default and asks for your consent before being enabled. Login auto-start is unchecked by default and can be changed here anytime.',
+      consentRequired: 'Please answer the first-run Crash Guard consent dialog in the main window before changing Guard settings here.',
       targetPrefix: 'File: ',
       btnCreate: 'Create / Update',
       btnRemove: 'Remove',
       btnRestore: 'Restore Backup',
       btnTestPopup: 'Preview Popup',
+      btnCleanup: 'Clean up',
       btnClose: 'Done',
       closedTitle: 'Setup closed',
       closedSub: 'You may close this window.',
@@ -457,7 +462,7 @@ export function renderSetupDialogHtml({
       launchCmd: state.launchCmd || 'dsh web',
       outDir: state.outDir || '',
       useUi: state.useUi !== false,
-      guardEnabled: state.guardEnabled !== false,
+      guardEnabled: Boolean(state.guardEnabled),
       autoStart: Boolean(state.autoStart),
     };
     let closed = false;
@@ -485,6 +490,14 @@ export function renderSetupDialogHtml({
         },
         body: JSON.stringify(body || {}),
       });
+      if (!res.ok) {
+        try {
+          const err = await res.json();
+          state = { ...state, feedback: { ok: false, message: err?.message || 'Request failed' } };
+          render();
+        } catch {}
+        return;
+      }
       if (res.ok) {
         state = await res.json();
         if (state.langPreference) {
@@ -583,18 +596,18 @@ export function renderSetupDialogHtml({
             '</div>' +
             '<div class="guard-card">' +
               '<label class="checkbox-row">' +
-                '<input id="guardEnabledCheck" type="checkbox" ' + (form.guardEnabled ? 'checked' : '') + ' />' +
+                '<input id="guardEnabledCheck" type="checkbox" ' + (form.guardEnabled ? 'checked' : '') + (state.consentPending ? ' disabled' : '') + ' />' +
                 '<span>' + esc(t.guardEnableToggle) + '</span>' +
               '</label>' +
               '<label class="checkbox-row">' +
-                '<input id="autoStartCheck" type="checkbox" ' + (form.autoStart ? 'checked' : '') + ' />' +
+                '<input id="autoStartCheck" type="checkbox" ' + (form.autoStart ? 'checked' : '') + (state.consentPending ? ' disabled' : '') + ' />' +
                 '<span>' + esc(t.autoStartToggle) + '</span>' +
               '</label>' +
               '<label class="checkbox-row">' +
                 '<input id="useUiCheck" type="checkbox" ' + (form.useUi ? 'checked' : '') + ' />' +
                 '<span>' + esc(t.uiToggle) + '</span>' +
               '</label>' +
-              '<div class="guard-hint">' + esc(t.autoStartHint) + '</div>' +
+              '<div class="guard-hint">' + esc(state.consentPending ? t.consentRequired : t.autoStartHint) + '</div>' +
             '</div>' +
           '</div>' +
           (feedback ? '<div class="feedback ' + (feedback.ok ? '' : 'err') + '">' + esc(feedback.message) + '</div>' : '') +
@@ -606,6 +619,7 @@ export function renderSetupDialogHtml({
         '<footer class="footer">' +
           '<div class="btn-group">' +
             '<button type="button" class="btn btn-ghost" id="btnClose">' + esc(t.btnClose) + '</button>' +
+            '<button type="button" class="btn btn-ghost" id="btnCleanup">' + esc(t.btnCleanup) + '</button>' +
             '<button type="button" class="btn btn-secondary" id="btnRestore"' + (doctor.latestBackupName ? '' : ' disabled') + '>' + esc(t.btnRestore) + '</button>' +
             '<button type="button" class="btn btn-secondary" id="btnTestPopup">' + esc(t.btnTestPopup) + '</button>' +
           '</div>' +
@@ -661,6 +675,7 @@ export function renderSetupDialogHtml({
       document.getElementById('btnCreate').onclick = () => callApi('/api/install-launcher', form);
       document.getElementById('btnRemove').onclick = () => callApi('/api/remove-launcher', form);
       document.getElementById('btnRestore').onclick = () => callApi('/api/restore', form);
+      document.getElementById('btnCleanup').onclick = () => callApi('/api/cleanup', { platform: form.platform });
       document.getElementById('btnTestPopup').onclick = () => callApi('/api/preview-recovery', {});
       document.getElementById('btnClose').onclick = async () => {
         await fetch('/api/close', { method: 'POST', headers: { 'X-Bisect-Token': BOOT.token } });
@@ -706,7 +721,7 @@ export async function startSetupUiServer({
   platform = process.platform,
   openBrowser = true,
   cliPath,
-  version = '0.4.8',
+  version = '0.4.9',
   getDoctorSummary,
   buildLauncherPreview = buildGuardLauncherSpec,
   onRestoreBackup,
@@ -778,7 +793,7 @@ export async function startSetupUiServer({
           lang: launcherLang,
         })
       : { filePath: launcher.filePath, contents: '' };
-    const guardCfg = dshHome ? readGuardConfig(dshHome) : { enabled: true, autoStart: false };
+    const guardCfg = dshHome ? readGuardConfig(dshHome) : { enabled: false, autoStart: false, consentPending: false };
     const autoStartStatus = getAutoStartStatus({
       platform: currentPrefs.platform,
       ...(autoStartDir ? { autoStartDir } : {}),
@@ -798,6 +813,7 @@ export async function startSetupUiServer({
       useUi: currentPrefs.useUi,
       guardEnabled: Boolean(guardCfg.enabled),
       autoStart: Boolean(guardCfg.autoStart || autoStartStatus.enabled),
+      consentPending: Boolean(guardCfg.consentPending),
       autoStartStatus,
       candidates,
       doctor: { ...doctor, latestBackupName },
@@ -903,33 +919,50 @@ export async function startSetupUiServer({
       const allowOsWrite = Boolean(autoStartDir) || !process.env.NODE_TEST_CONTEXT;
 
       if (dshHome) {
-        if (typeof body.enabled === 'boolean') {
-          setGuardEnabled(dshHome, body.enabled, { profile: targetProfile });
-        }
-        if (typeof body.autoStart === 'boolean') {
-          if (body.autoStart) {
-            if (allowOsWrite) {
-              enableAutoStart({
+        const cfgBefore = readGuardConfig(dshHome);
+        const nextEnabled =
+          typeof body.enabled === 'boolean' ? body.enabled : Boolean(cfgBefore.enabled);
+        const nextAutoStart =
+          typeof body.autoStart === 'boolean' ? body.autoStart : Boolean(cfgBefore.autoStart);
+        if (cfgBefore.consentPending) {
+          sendJson(409, {
+            ok: false,
+            error: 'consent_required',
+            message:
+              activeLang === 'en'
+                ? 'Answer the first-run Crash Guard consent dialog in the main window first.'
+                : '请先在主界面的首次同意弹窗中确认防崩守护设置。',
+          });
+          return;
+        } else {
+          if (typeof body.enabled === 'boolean') {
+            setGuardEnabled(dshHome, body.enabled, { profile: targetProfile });
+          }
+          if (typeof body.autoStart === 'boolean') {
+            if (body.autoStart) {
+              if (allowOsWrite) {
+                enableAutoStart({
+                  platform: currentPrefs.platform,
+                  ...(autoStartDir ? { autoStartDir } : {}),
+                  dshHome,
+                  profile: targetProfile,
+                  cliPath,
+                  lang: currentPrefs.langPreference === 'auto' ? 'auto' : activeLang,
+                });
+              }
+            } else if (allowOsWrite) {
+              disableAutoStart({
                 platform: currentPrefs.platform,
                 ...(autoStartDir ? { autoStartDir } : {}),
                 dshHome,
                 profile: targetProfile,
                 cliPath,
-                lang: currentPrefs.langPreference === 'auto' ? 'auto' : activeLang,
               });
             }
-          } else if (allowOsWrite) {
-            disableAutoStart({
-              platform: currentPrefs.platform,
-              ...(autoStartDir ? { autoStartDir } : {}),
-              dshHome,
-              profile: targetProfile,
-              cliPath,
-            });
+            writeGuardConfig(dshHome, { autoStart: body.autoStart });
           }
-          writeGuardConfig(dshHome, { autoStart: body.autoStart });
+          ackFirstRunNotice(dshHome);
         }
-        ackFirstRunNotice(dshHome);
       }
 
       const nextState = computeState();
@@ -1024,6 +1057,35 @@ export async function startSetupUiServer({
               activeLang === 'en'
                 ? `Nothing removed (${resRemove.reason}): ${resRemove.filePath}`
                 : `未移除文件（${resRemove.reason}）：${resRemove.filePath}`,
+          };
+      sendJson(200, computeState());
+      return;
+    }
+
+    if (req.method === 'POST' && reqPath === '/api/cleanup') {
+      const body = await readBody(req);
+      if (body.platform) currentPrefs.platform = normalizePlatform(body.platform);
+      const activeLang = resolveActiveLang();
+      const doctor = getDoctorSummary ? getDoctorSummary() : { profile: profile || 'web' };
+      const res = runCleanup({
+        dshHome,
+        profile: doctor.profile || profile || 'web',
+        platform: currentPrefs.platform,
+        autoStartDir,
+        outDir: currentPrefs.outDir || defaultOutDir,
+        cliPath,
+      });
+      feedback = res.ok
+        ? {
+            ok: true,
+            message:
+              activeLang === 'en'
+                ? `Cleanup done: stopped ${res.stoppedWatchdogs.length} watchdog(s), closed ${res.closedRecoveryWindows.length} recovery window(s); auto-start, launcher, state and temp files were removed. User files and DSH data were not touched.`
+                : `清理完成：已停止 ${res.stoppedWatchdogs.length} 个看门狗、关闭 ${res.closedRecoveryWindows.length} 个恢复窗口，并移除开机自启、启动器、状态与临时文件；未删除用户文件和 DSH 数据。`,
+          }
+        : {
+            ok: false,
+            message: activeLang === 'en' ? 'Cleanup failed. Please check permissions.' : '清理失败，请检查权限。',
           };
       sendJson(200, computeState());
       return;

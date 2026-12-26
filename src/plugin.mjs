@@ -21,14 +21,17 @@ import {
 import { isSelfBisectPlugin, mergeProfilePlugins, parseCordisPatch } from './patch-parser.mjs';
 import {
   ackFirstRunNotice,
+  completeFirstRunConsent,
   getWatchdogStatus,
   initializeFirstRunDefaults,
   readGuardConfig,
   recordWatchdogError,
   setGuardEnabled,
   spawnWatchdogSidecar,
+  startHostHeartbeat,
   writeGuardConfig,
 } from './watchdog.mjs';
+import { runCleanup } from './cleanup.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CLI_PATH = path.resolve(__dirname, '..', 'bin', 'dsh-plugin-bisect.mjs');
@@ -85,6 +88,60 @@ export function createPluginActions(config = {}) {
     ackNotice() {
       ackFirstRunNotice(target.dshHome);
       return getWatchdogStatus(target.dshHome);
+    },
+
+    completeConsent(choice = {}) {
+      const accepted = Boolean(choice.accepted);
+      const enableGuard = accepted && choice.enableGuard !== false;
+      const autoStart = accepted && Boolean(choice.autoStart);
+      const allowOsWrite = Boolean(config.autoStartDir) || !process.env.NODE_TEST_CONTEXT;
+      completeFirstRunConsent(target.dshHome, {
+        accepted,
+        enableGuard,
+        autoStart,
+        profile: target.profile,
+        lang: baseLauncherOptions.lang,
+        autoStartDir: config.autoStartDir || '',
+        cliPath: baseLauncherOptions.cliPath,
+        allowOsAutoStart: allowOsWrite,
+      });
+      let spawnInfo = null;
+      let spawnError = '';
+      if (enableGuard) {
+        try {
+          spawnInfo = spawnWatchdogSidecar({
+            dshHome: target.dshHome,
+            profile: target.profile,
+            targetPid,
+            lang: baseLauncherOptions.lang,
+            cliPath: baseLauncherOptions.cliPath,
+            launchCmd: watchdogLaunchCmd,
+            spawnFn: config.spawnFn,
+          });
+        } catch (err) {
+          spawnError = err?.message ? String(err.message) : 'spawn_failed';
+          recordWatchdogError(target.dshHome, spawnError);
+        }
+      }
+      return {
+        ...getWatchdogStatus(target.dshHome),
+        accepted,
+        enableGuard,
+        autoStart,
+        ...(spawnInfo ? { spawned: Boolean(spawnInfo.spawned), spawnReason: spawnInfo.reason || '' } : {}),
+        ...(spawnError ? { spawnError } : {}),
+      };
+    },
+
+    cleanup() {
+      return runCleanup({
+        dshHome: target.dshHome,
+        profile: target.profile,
+        platform: baseLauncherOptions.platform,
+        autoStartDir: config.autoStartDir || '',
+        outDir: typeof baseLauncherOptions.outDir === 'string' ? baseLauncherOptions.outDir : '',
+        cliPath: baseLauncherOptions.cliPath,
+      });
     },
 
     setAutoStart(enabled) {
@@ -287,8 +344,38 @@ export function apply(ctx, config = {}) {
     );
   }
 
+  // Write a lightweight host heartbeat so the watchdog can detect that DSH is
+  // actually healthy again (same profile/DSH_HOME) and close the recovery window.
+  let heartbeat = null;
+  try {
+    const targetInfo = detectDshProfile({ dshHome: config.dshHome, profile: config.profile });
+    if (!process.env.NODE_TEST_CONTEXT) {
+      heartbeat = startHostHeartbeat({
+        dshHome: targetInfo.dshHome,
+        profile: targetInfo.profile,
+      });
+    }
+  } catch {
+    heartbeat = null;
+  }
+
   // Mount HTTP endpoints used by client.js (`sidebar.footer.action` Guard switch)
   const routeDisposers = [];
+  if (heartbeat && ctx?.effect) {
+    try {
+      ctx.effect(() => () => {
+        try { heartbeat.stop(); } catch {}
+      });
+    } catch {
+      routeDisposers.push(() => {
+        try { heartbeat.stop(); } catch {}
+      });
+    }
+  } else if (heartbeat) {
+    routeDisposers.push(() => {
+      try { heartbeat.stop(); } catch {}
+    });
+  }
   const mountRoute = (routeDef) => {
     if (!ctx?.connection?.fetch || typeof ctx.connection.fetch.register !== 'function') return;
     const registerFn = () => ctx.connection.fetch.register(routeDef);
@@ -321,6 +408,24 @@ export function apply(ctx, config = {}) {
       const next =
         typeof body?.enabled === 'boolean' ? actions.toggleGuard(body.enabled) : actions.toggleGuard();
       return jsonResponse(next);
+    },
+  });
+
+  mountRoute({
+    path: '/api/dsh-bisect.consent',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ ok: false, error: 'invalid_json' }, 400);
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return jsonResponse({ ok: false, error: 'invalid_body' }, 400);
+      }
+      return jsonResponse(actions.completeConsent(body));
     },
   });
 

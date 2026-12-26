@@ -1,25 +1,29 @@
-# dsh-plugin-bisect (v0.4.8)
+# dsh-plugin-bisect (v0.4.9)
 
-> **首次使用默认开启防崩与开机自启守护：崩溃时接管并关闭原生错误弹窗，在隔离环境中自动排查问题插件，处理未完成期间误关可自动唤醒，恢复后自动关闭并一键重启 DSH。**
+> **显式同意后才开启的防崩溃守护：接管并关闭原生错误弹窗，在隔离环境中自动排查问题插件，恢复健康前保持恢复窗口可用，恢复后约 4 秒无异常自动关闭并一键重启 DSH。**
 
-`dsh-plugin-bisect` 以 DSH 原生插件形态运行，在左下角侧边栏底部（`sidebar.footer.action`）提供轻量 **「守护: 开 / 关」（支持自动识别与设置内切换 中文 / English）** 开关。首次使用时默认开启防崩守护及开机自启守护（`--watch-daemon`）并弹出一次性提示条，可随时点击「去设置」关闭；崩溃发生时自动接管原生报错窗口，区分 **`⚠ 出错插件`**、**`🔒 核心保护`**、**`系统内置`** 与 **`原已禁用`** 状态，排查或应用勾选完成后自动关闭恢复窗口。
+`dsh-plugin-bisect` 以 DSH 原生插件形态运行，在左下角侧边栏底部（`sidebar.footer.action`）提供轻量 **「守护: 开 / 关」（支持自动识别与设置内切换 中文 / English）** 开关。**首次使用不会静默开启任何守护或开机自启**：会弹出一次性明确同意窗口，其中「开启防崩守护」默认勾选、「随系统启动」默认不勾且依赖守护；点「暂不开启」会持久化拒绝，当前同意版本内不再重复询问。升级时检测到 v0.4.8 的旧静默开机自启会先清掉旧自启项，再重新征求同意。
 
 [English README](./README.md) · [官方 PR 草案](./docs/UPSTREAM_PR_PROPOSAL.md)
 
 ## 使用方案说明
 
-### 方案 A（推荐 · 原生插件零感方案）
+### 方案 A（推荐 · 原生插件）
 
 1. **安装为 DSH 插件（`dsh-plugin-bisect`）**：
-   - 首次加载自动初始化配置并默认开启「防崩守护」与「开机自启守护」，在左下角按钮上方显示一次性提醒气泡（「已默认开启防崩与开机自启守护」，提供「去设置」与「知道了」按钮）。
-   - 服务端遵循 Cordis 4 契约声明 `inject = ['connection']`，提供 `/api/dsh-bisect.status`、`/api/dsh-bisect.toggle`、`/api/dsh-bisect.ack-notice` 与 `/api/dsh-bisect.open-setup` 接口。
-2. **持久看门狗、原生报错接管与高分屏图标**：
-   - 守护开启后会拉起持久看门狗（`--watch`）及开机自启守护进程（`--watch-daemon`），注入 `ELECTRON_RUN_AS_NODE=1` 并在窗口标题栏嵌入 `32/64/128` 多尺寸高清晰护盾图标。
-   - 检测到崩溃且存在有效重启路径时，自动温和关闭 DSH 原生红色报错弹窗，弹出屏幕居中 `600×500` 的卡片式恢复窗口；若恢复尚未完成时窗口被意外关闭，看门狗会在进程/故障仍在时重新唤醒，进程恢复健康或关闭守护则自动退出窗口。
-3. **三层极端情况防护、插件角色识别与多问题插件定位**：
+   - 首次加载弹出显式同意窗口：**开启防崩守护**（默认勾选）与 **随系统启动**（默认不勾，依赖守护）。选择 **暂不开启** 会记住拒绝并保持全部关闭；尚未表态前点击左下角开关会重新打开同意窗口。
+   - 服务端遵循 Cordis 4 契约声明 `inject = ['connection']`，提供 `/api/dsh-bisect.status`、`/api/dsh-bisect.toggle`、`/api/dsh-bisect.consent`、`/api/dsh-bisect.ack-notice` 与 `/api/dsh-bisect.open-setup` 接口。
+2. **持久看门狗、主机心跳与原生报错接管**：
+   - 用户同意后才会拉起持久看门狗（`--watch`）及可选的系统登录自启守护（`--watch-daemon`），注入 `ELECTRON_RUN_AS_NODE=1` 并在窗口标题栏嵌入 `32/64/128` 多尺寸高清晰护盾图标。
+   - 插件按 profile 写入主机心跳 `bisect-host.json`（约每 1.2 秒；超过 6 秒视为过期；正常退出写入退出标记）。恢复窗口只有在同一 profile 连续健康约 4 秒（或守护被关闭）后才自动关闭。
+   - 检测到崩溃且存在有效重启路径时，自动温和关闭 DSH 原生红色报错弹窗，弹出屏幕居中 `600×500` 的卡片式恢复窗口；恢复尚未完成时窗口被误关会自动唤醒。
+3. **恢复窗口生命周期与安全清理**：
+   - 每个恢复窗口使用 `os.tmpdir()` 下唯一的 `--user-data-dir`，并记录 PID + 启动时间。关闭时先等待页面通过 `/api/heartbeat` 收到 `autoClosed` 后自己调用 `window.close()`；只有握手超时后才终止已核对身份的自家 Chromium `--app` 子进程，绝不按 `chrome.exe` 名字杀浏览器。
+   - 若回退到默认浏览器，不跟踪子进程，只依赖页面自行关闭。
+4. **三层极端情况防护、插件角色识别与多问题插件定位**：
    - **第 1 层（日志点名快速通道 / 启动前秒退兜底）**：若崩溃日志点名了 1 个或多个插件，先联合测试并裁剪误报项；搭配开机自启守护或方案 B 可捕获插件加载前的秒退。
    - **第 2 层（多问题插件迭代二分）**：存在多个故障插件时，自动在 `os.tmpdir()` 沙箱迭代前缀二分（最多 `maxCulprits=8` 个），并在结束时裁剪冲突对中的冗余禁用项。
-   - **第 3 层（非插件崩溃 / 角色标注 / 写入兜底）**：列表内直观标注 **`⚠ 出错插件`**（淡红底高亮与状态提示）、**`🔒 核心保护 · 不可关闭`**（强制勾选锁定）、**`系统内置`** 与 **`原已禁用`**；点击 **「应用勾选」** 先创建时间戳备份再保存，并支持 **「重启 DSH」** 一键拉起。
+   - **第 3 层（非插件崩溃 / 角色标注 / 写入兜底）**：列表内直观标注 **`⚠ 出错插件`**、**`🔒 核心保护 · 不可关闭`**、**`系统内置`** 与 **`原已禁用`**；点击 **「应用勾选」** 先创建时间戳备份再保存，并支持 **「重启 DSH」** 一键拉起。
 
 ### 方案 B（备用 · 桌面独立设置与防崩启动器）
 
@@ -28,21 +32,39 @@
 - macOS: 双击包内的 `DSH Guard Setup.command`
 - Linux: 终端运行 `npx dsh-plugin-bisect --setup`（或 `--launcher-ui`）
 
-可在本地配置向导中随时开启/关闭「防崩守护」、「开机自启守护」、切换界面语言（自动 / 中文 / English）或创建「DSH Guard」桌面快捷方式。
+可在本地配置向导中随时开启/关闭「防崩守护」「开机自启守护」、切换界面语言（自动 / 中文 / English）或创建「DSH Guard」桌面快捷方式（首次同意需先在主界面弹窗确认）。
+
+## 一键清理与卸载
+
+不需要单独写卸载程序。在设置窗口点 **「一键清理」**，或在终端运行：
+
+```bash
+npx dsh-plugin-bisect --cleanup
+# 等价别名
+npx dsh-plugin-bisect --uninstall
+```
+
+清理会：仅停止通过命令行与启动时间核对过的自家看门狗、按 `dsh-bisect-ui-window` 标记关闭自家恢复窗口、移除带标记的开机自启与桌面启动器、删除 `bisect-guard.json`、`bisect-host.json`、`bisect-watchdog.log` 以及临时目录里的 `dsh-bisect-*`。**不会删除你的文件、DSH profile 或 DSH 数据。**
+
+要彻底移除插件：先在 DSH 插件管理里移除本插件（停止注入前端 UI），再跑一次清理以停掉看门狗和开机自启；若是从 zip 安装，最后删除解压出来的插件目录即可。
 
 ## 命令行工具（零第三方依赖 · Node.js >= 18）
 
 ```bash
-# 通过命令行开启 / 关闭左下角防崩守护偏好
+# 通过命令行开启 / 关闭防崩溃守护偏好（开启即视为同意）
 npx dsh-plugin-bisect --enable-guard
 npx dsh-plugin-bisect --disable-guard
 
 # 会话看门狗或开机常驻守护进程模式
-npx dsh-plugin-bisect --watch --pid <dshPid> [--launch-cmd "<dsh启动命令>"]
+npx dsh-plugin-bisect --watch --pid <dshPid> [--pid-started-at <ms>] [--launch-cmd "<dsh启动命令>"]
 npx dsh-plugin-bisect --watch-daemon
 
-# 打开本地设置向导（守护 / 开机自启 / 语言 / 桌面快捷方式）
+# 打开本地设置向导（守护设置 / 开机自启 / 语言 / 清理；首次同意在主界面弹窗完成）
 npx dsh-plugin-bisect --setup
+
+# 停止看门狗、关闭恢复窗口、移除自启/启动器、清理状态与临时目录
+npx dsh-plugin-bisect --cleanup
+npx dsh-plugin-bisect --uninstall
 
 # 包裹某次启动（自主检测退出码、超时、致命日志与健康探针）
 npx dsh-plugin-bisect --guard --ui --health-url "http://127.0.0.1:3000/" --timeout-ms 15000 -- <你的 DSH 启动命令>
@@ -57,6 +79,23 @@ npx dsh-plugin-bisect --doctor
 npx dsh-plugin-bisect --restore
 ```
 
+## 跨平台说明
+
+- **Windows**：完整实现并做过真机验证（`.cmd` 自启、Startup 目录、PowerShell 进程启动时间/命令行校验、高 DPI 独立窗口）。`.cmd` 快捷方式里的 Node 需要写绝对路径。
+- **macOS**：已实现 LaunchAgent `.plist`、`.command` 启动器和 POSIX `ps` 身份校验；恢复窗口优先找已安装的 Chromium 系浏览器用 `--app`，否则回退默认浏览器。相关分支用平台参数覆盖做了单元测试，但尚未在真实 macOS 机器验证。
+- **Linux**：已实现 `.desktop` 自启、`ps` / `/proc` 身份校验及同样的 Chromium `--app` / 浏览器回退逻辑；尚未在真实 Linux 桌面验证。
+- 无原生编译产物、无第三方运行时依赖；要求 Node.js >= 18 且能拿到 DSH 启动命令。
+
+## 手工测试方案（未自动执行）
+
+1. 用 `bisect-test` profile 打开 DSH，确认首次出现同意弹窗：**开启防崩守护**已勾选，**随系统启动**未勾选，且此时没有自启文件/看门狗进程。
+2. 点 **暂不开启**，重启 DSH，确认不再重复弹窗且守护保持关闭。
+3. 在设置里只开启守护、不开自启，确认左下角开关变开且无 Startup 项；再开启自启，确认带标记的自启项出现。
+4. 触发演示崩溃插件，确认原生错误弹窗被替换、恢复窗口打开且临时目录出现唯一的 `dsh-bisect-ui-window-*` profile；DSH 不健康期间窗口保持打开。
+5. 禁用故障插件或让 DSH 正常启动，确认恢复窗口在连续约 4 秒健康心跳后才自动关闭。
+6. 执行 `--cleanup`，确认看门狗与恢复窗口被停止、自启项消失、`bisect-guard.json`/`bisect-host.json`/`bisect-watchdog.log` 及 `dsh-bisect-*` 临时目录被清理，而用户文件与 DSH profile 未被改动。
+7. 模拟 v0.4.8 旧配置（含静默自启），确认迁移会移除旧自启并再次询问同意。
+
 ## 环境变量优先级支持
 
 - `DSH_PROFILE_DIR`: 若指定，最高优先级直接采用该目录作为配置 Profile 目录。
@@ -66,7 +105,9 @@ npx dsh-plugin-bisect --restore
 
 ## 安全与透明原则
 
-- 全程以纯 `.mjs` 脚本在用户本机 Node.js 运行时下运行（`process.execPath` + `windowsHide: true`），开机自启仅在用户启动目录（`Startup` / `LaunchAgents` / `~/.config/autostart`）写入显式标记的可读脚本，支持在设置界面一键移除。
+- **必须显式同意**：首次运行不会自动开启守护或开机自启；只有明确同意才启用，拒绝会被持久化记住。
+- 全程以纯 `.mjs` 脚本在本机 Node.js 运行时下运行（`process.execPath` + `windowsHide: true`），开机自启仅在用户启动目录（`Startup` / `LaunchAgents` / `~/.config/autostart`）写入带显式标记的可读脚本，可在设置界面一键清理。
+- 进程控制前先校验命令行/标记与 PID 启动时间，避免误杀其他进程或用户浏览器。
 
 ## 本地测试
 
@@ -77,4 +118,3 @@ npm test
 ## 开源协议
 
 MIT
-
