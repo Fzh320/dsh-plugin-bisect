@@ -172,7 +172,30 @@ function stopChildProcess(child) {
   }
 }
 
-function readLatestHostCrashFromDirs(dirs, sinceMs = 0) {
+export function snapshotHostCrashLogs(dirs) {
+  const mtimes = new Map();
+  if (!Array.isArray(dirs) || dirs.length === 0) return mtimes;
+  for (const dir of dirs) {
+    if (!dir || !fs.existsSync(dir)) continue;
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (!/^crash-.*-host\.log$/i.test(name)) continue;
+        const fullPath = path.join(dir, name);
+        try {
+          const stat = fs.statSync(fullPath);
+          mtimes.set(fullPath, stat.mtimeMs);
+        } catch {
+          // ignore unreadable file
+        }
+      }
+    } catch {
+      // ignore unreadable log dir
+    }
+  }
+  return mtimes;
+}
+
+function readLatestHostCrashFromDirs(dirs, sinceMs = 0, initialCrashMtimes = null) {
   if (!Array.isArray(dirs) || dirs.length === 0) return null;
   const matches = [];
   for (const dir of dirs) {
@@ -182,7 +205,14 @@ function readLatestHostCrashFromDirs(dirs, sinceMs = 0) {
         if (!/^crash-.*-host\.log$/i.test(name)) continue;
         const fullPath = path.join(dir, name);
         const stat = fs.statSync(fullPath);
-        if (stat.mtimeMs >= sinceMs - 1000 && stat.size > 0) {
+        if (stat.size <= 0) continue;
+        if (initialCrashMtimes instanceof Map) {
+          const prevMtime = initialCrashMtimes.get(fullPath);
+          if (prevMtime !== undefined && stat.mtimeMs <= prevMtime) continue;
+          if (prevMtime === undefined || stat.mtimeMs > prevMtime) {
+            matches.push({ fullPath, mtimeMs: stat.mtimeMs });
+          }
+        } else if (stat.mtimeMs >= sinceMs - 1000) {
           matches.push({ fullPath, mtimeMs: stat.mtimeMs });
         }
       }
@@ -215,9 +245,17 @@ export function runAutoProbeProcess({
   crashLogDirs = [],
   crashPollIntervalMs = 200,
   sinceMs = Date.now(),
+  initialCrashMtimes = null,
   fatalPatterns = DEFAULT_FATAL_PATTERNS,
 } = {}) {
   return new Promise((resolve) => {
+    // Capture baseline crash log mtimes right before spawning so pre-existing crash logs
+    // from an earlier run never falsely fail this probe.
+    const baselineCrashMtimes =
+      initialCrashMtimes instanceof Map
+        ? initialCrashMtimes
+        : snapshotHostCrashLogs(crashLogDirs);
+
     const inv = normalizeSpawnInvocation(command, args, { shell });
     const childEnv = { ...process.env };
     if (!Object.prototype.hasOwnProperty.call(env, 'ELECTRON_RUN_AS_NODE')) {
@@ -282,7 +320,7 @@ export function runAutoProbeProcess({
     });
 
     child.on('close', (code, signal) => {
-      const crashFile = readLatestHostCrashFromDirs(crashLogDirs, sinceMs);
+      const crashFile = readLatestHostCrashFromDirs(crashLogDirs, sinceMs, baselineCrashMtimes);
       if (healthUrl && !settled) {
         probeHealthUrl(healthUrl, { timeoutMs: 1200 }).then((health) => {
           finish({
@@ -309,7 +347,7 @@ export function runAutoProbeProcess({
     if (Array.isArray(crashLogDirs) && crashLogDirs.length > 0) {
       crashTimer = setInterval(() => {
         if (settled) return;
-        const crashFile = readLatestHostCrashFromDirs(crashLogDirs, sinceMs);
+        const crashFile = readLatestHostCrashFromDirs(crashLogDirs, sinceMs, baselineCrashMtimes);
         if (!crashFile) return;
         const verdict = inspectProbeResult({
           code: 0,
@@ -355,7 +393,7 @@ export function runAutoProbeProcess({
 
     timeoutTimer = setTimeout(() => {
       if (settled) return;
-      const crashFile = readLatestHostCrashFromDirs(crashLogDirs, sinceMs);
+      const crashFile = readLatestHostCrashFromDirs(crashLogDirs, sinceMs, baselineCrashMtimes);
       stopChildProcess(child);
       finish({
         code: 1,

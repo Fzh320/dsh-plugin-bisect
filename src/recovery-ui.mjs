@@ -1,5 +1,8 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 function escapeHtml(value) {
@@ -15,25 +18,162 @@ function safeJsonForScript(obj) {
   return JSON.stringify(obj).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
 }
 
-export function openLocalUrl(url) {
+/**
+ * Resolves a standalone Chromium `--app` window invocation (no tabs, no address bar)
+ * using browsers already installed on the host machine. Zero unsigned binaries.
+ */
+export function buildAppWindowSpec(
+  url,
+  {
+    platform = process.platform,
+    existsSync = fs.existsSync,
+    env = process.env,
+    tempDir = os.tmpdir(),
+    width = 620,
+    height = 720,
+  } = {},
+) {
+  const safeUrl = String(url || '');
+  if (!/^http:\/\/127\.0\.0\.1:\d+\//.test(safeUrl)) {
+    return null;
+  }
+
+  const candidates = [];
+  if (platform === 'win32') {
+    const pf = env.ProgramFiles || 'C:\\Program Files';
+    const pfx86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const localApp = env.LOCALAPPDATA || '';
+    candidates.push(
+      { browser: 'edge', bin: path.join(pfx86, 'Microsoft', 'Edge', 'Application', 'msedge.exe') },
+      { browser: 'edge', bin: path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe') },
+      { browser: 'chrome', bin: path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe') },
+      { browser: 'chrome', bin: path.join(pfx86, 'Google', 'Chrome', 'Application', 'chrome.exe') },
+    );
+    if (localApp) {
+      candidates.push(
+        { browser: 'chrome', bin: path.join(localApp, 'Google', 'Chrome', 'Application', 'chrome.exe') },
+        { browser: 'edge', bin: path.join(localApp, 'Microsoft', 'Edge', 'Application', 'msedge.exe') },
+      );
+    }
+  } else if (platform === 'darwin') {
+    candidates.push(
+      { browser: 'edge', bin: '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge' },
+      { browser: 'chrome', bin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' },
+      { browser: 'chromium', bin: '/Applications/Chromium.app/Contents/MacOS/Chromium' },
+    );
+  } else {
+    const pathDirs = String(env.PATH || '').split(path.delimiter).filter(Boolean);
+    const linuxBins = [
+      { browser: 'edge', name: 'microsoft-edge' },
+      { browser: 'chrome', name: 'google-chrome' },
+      { browser: 'chromium', name: 'chromium' },
+      { browser: 'chromium', name: 'chromium-browser' },
+    ];
+    for (const item of linuxBins) {
+      for (const dir of pathDirs) {
+        candidates.push({ browser: item.browser, bin: path.join(dir, item.name) });
+      }
+    }
+    candidates.push(
+      { browser: 'chrome', bin: '/usr/bin/google-chrome' },
+      { browser: 'chromium', bin: '/usr/bin/chromium' },
+      { browser: 'chromium', bin: '/usr/bin/chromium-browser' },
+      { browser: 'edge', bin: '/usr/bin/microsoft-edge' },
+    );
+  }
+
+  const found = candidates.find((c) => {
+    try {
+      return c.bin && existsSync(c.bin);
+    } catch {
+      return false;
+    }
+  });
+  if (!found) return null;
+
+  const userDataDir = path.join(tempDir, 'dsh-bisect-ui-window');
+  return {
+    browser: found.browser,
+    command: found.bin,
+    args: [
+      `--app=${safeUrl}`,
+      `--window-size=${width},${height}`,
+      '--new-window',
+      `--user-data-dir=${userDataDir}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+    ],
+  };
+}
+
+function openFallbackBrowser(safeUrl, { spawnFn = spawn, platform = process.platform } = {}) {
+  try {
+    let child;
+    if (platform === 'win32') {
+      child = spawnFn('rundll32', ['url.dll,FileProtocolHandler', safeUrl], {
+        detached: true,
+        stdio: 'ignore',
+      });
+    } else if (platform === 'darwin') {
+      child = spawnFn('open', [safeUrl], { detached: true, stdio: 'ignore' });
+    } else {
+      child = spawnFn('xdg-open', [safeUrl], { detached: true, stdio: 'ignore' });
+    }
+    if (typeof child?.on === 'function') {
+      child.on('error', () => {});
+    }
+    if (typeof child?.unref === 'function') {
+      child.unref();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function openLocalUrl(
+  url,
+  {
+    preferAppWindow = true,
+    spawnFn = spawn,
+    platform = process.platform,
+    appWindowSpec,
+  } = {},
+) {
   try {
     const safeUrl = String(url || '');
     if (!/^http:\/\/127\.0\.0\.1:\d+\//.test(safeUrl)) {
       return false;
     }
-    let child;
-    if (process.platform === 'win32') {
-      child = spawn('rundll32', ['url.dll,FileProtocolHandler', safeUrl], {
-        detached: true,
-        stdio: 'ignore',
-      });
-    } else if (process.platform === 'darwin') {
-      child = spawn('open', [safeUrl], { detached: true, stdio: 'ignore' });
-    } else {
-      child = spawn('xdg-open', [safeUrl], { detached: true, stdio: 'ignore' });
+
+    if (preferAppWindow) {
+      const appSpec = appWindowSpec !== undefined ? appWindowSpec : buildAppWindowSpec(safeUrl, { platform });
+      if (appSpec) {
+        try {
+          let fellBack = false;
+          const appChild = spawnFn(appSpec.command, appSpec.args, {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: false,
+          });
+          if (typeof appChild?.on === 'function') {
+            appChild.on('error', () => {
+              if (fellBack) return;
+              fellBack = true;
+              openFallbackBrowser(safeUrl, { spawnFn, platform });
+            });
+          }
+          if (typeof appChild?.unref === 'function') {
+            appChild.unref();
+          }
+          return true;
+        } catch {
+          // Fall through cleanly to default browser
+        }
+      }
     }
-    child.unref();
-    return true;
+
+    return openFallbackBrowser(safeUrl, { spawnFn, platform });
   } catch {
     return false;
   }
@@ -246,6 +386,19 @@ export function renderRecoveryDialogHtml({
       word-break: break-word;
       max-height: 148px;
       overflow: auto;
+    }
+    .diag-section {
+      margin-top: 14px;
+    }
+    .diag-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      margin-bottom: 6px;
+    }
+    .diag-block {
+      margin-top: 0;
+      max-height: 168px;
     }
     .notice {
       margin-top: 12px;
@@ -526,7 +679,10 @@ export function renderRecoveryDialogHtml({
       manualSelectTitle: '未能自动定性，请手动勾选排查',
       manualSelectHint: '原配置未改动。打勾表示「正在运行」，取消打勾表示「已禁用」，确认后点击「应用勾选」生效。',
       baselineFailedTitle: '禁用全部第三方插件后仍无法启动',
-      baselineFailedHint: '这通常不是插件问题（可能是主程序损坏、端口占用、磁盘/权限或配置格式错误）。未改动你的原配置，建议恢复备份或复制诊断报告。',
+      baselineFailedHint: '这通常说明探针环境或主程序本身异常（而非第三方插件）。未改动原配置，请查看下方探针诊断摘要或恢复备份。',
+      partialTitle: '仅定位到部分嫌疑，启动验证仍未通过',
+      partialHint: '已对嫌疑项做过最终启动验证但仍未恢复，未改动你的原配置。请查看下方诊断信息继续排查或恢复备份。',
+      diagTitle: '探针诊断摘要',
       doneHint: '已创建时间戳备份，其余健康插件与偏好设置均原样保留。',
       doneSelectHint: '取消打勾即禁用该插件，打勾表示保持运行。确认后点击「应用勾选」即会先备份再保存。',
       statusRunning: '正在运行',
@@ -570,7 +726,10 @@ export function renderRecoveryDialogHtml({
       manualSelectTitle: 'Could not auto-isolate — review checkboxes manually',
       manualSelectHint: 'Profile left untouched. Checked = Running, Unchecked = Disabled. Click Apply selection when ready.',
       baselineFailedTitle: 'Still fails with all third-party plugins disabled',
-      baselineFailedHint: 'Likely not a plugin issue (corrupt app binary, port conflict, permissions, or broken config). Original profile was left untouched.',
+      baselineFailedHint: 'This usually indicates a probe environment or host-level failure rather than a third-party plugin. Original profile is untouched; check diagnostics below or restore backup.',
+      partialTitle: 'Partial culprits found — startup check still fails',
+      partialHint: 'Final startup verification did not pass with these culprits disabled. Original profile was left untouched; review diagnostics below or restore backup.',
+      diagTitle: 'Probe diagnostics',
       doneHint: 'A timestamped backup was saved and all healthy plugins and settings remain intact.',
       doneSelectHint: 'Checked = Running, Unchecked = Disabled. Click Apply selection to back up and save.',
       statusRunning: 'Running',
@@ -694,6 +853,14 @@ export function renderRecoveryDialogHtml({
       return '<div class="steps">' + rows + '</div>';
     }
 
+    function renderDiagnostics(diagText) {
+      if (!diagText) return '';
+      return '<div class="diag-section">' +
+        '<div class="diag-label">' + esc(t.diagTitle) + '</div>' +
+        '<pre class="error-block diag-block">' + esc(diagText) + '</pre>' +
+      '</div>';
+    }
+
     function renderDiff(diffPreview) {
       if (!diffPreview) return '';
       const lines = diffPreview.split(/\\r?\\n/).map((line) => {
@@ -774,9 +941,10 @@ export function renderRecoveryDialogHtml({
         .replace(/\\/Users\\/[^/\\s'"]+/g, '<HOME>')
         .replace(/\\/home\\/[^/\\s'"]+/g, '<HOME>')
         .replace(/\\b(sk-[A-Za-z0-9_-]{8,})\\b/g, '<REDACTED_KEY>');
+      const diag = state.probeDiagnostics ? '\\n\\n### Probe Diagnostics\\n\`\`\`text\\n' + state.probeDiagnostics + '\\n\`\`\`' : '';
       return '### DSH Crash Diagnostic Report (dsh-plugin-bisect)\\n\\n' +
         '- Source: ' + (state.sourceLabel || 'cordis.patch.yml') + '\\n\\n' +
-        '\`\`\`text\\n' + safeExcerpt + '\\n\`\`\`';
+        '\`\`\`text\\n' + safeExcerpt + '\\n\`\`\`' + diag;
     }
 
     function render() {
@@ -854,12 +1022,41 @@ export function renderRecoveryDialogHtml({
             ? '<button class="btn ' + (state.selectionSaved ? 'btn-secondary' : 'btn-primary') + '" id="btnApply">' + esc(t.btnApply) + '</button>'
             : '') +
           '<button class="btn ' + (hasChecklist && !state.selectionSaved ? 'btn-secondary' : 'btn-primary') + '" id="btnRelaunch">' + esc(t.btnRelaunch) + '</button>';
+      } else if (phase === 'partial') {
+        iconKind = 'warn';
+        const activeList = draftPlugins || state.plugins || [];
+        const hasChecklist = activeList.length > 0;
+        const partialList = Array.isArray(state.culprits) ? state.culprits : [];
+        const runningCount = hasChecklist
+          ? activeList.filter((p) => p.protected || !p.disabled).length
+          : state.preservedCount;
+        const totalCount = hasChecklist ? activeList.length : state.totalPlugins;
+        bodyHtml =
+          '<h1>' + esc(t.partialTitle) + '</h1>' +
+          '<p class="subhint">' + esc(t.partialHint) + '</p>' +
+          '<div class="metrics">' +
+            '<div><div class="metric-label">' + esc(t.mCulprit) + '</div><div class="metric-value metric-err" title="' + esc(partialList.join(', ')) + '">' + esc(partialList.join(', ') || '-') + '</div></div>' +
+            '<div><div class="metric-label">' + esc(t.mPreserved) + '</div><div class="metric-value">' + esc(runningCount) + '/' + esc(totalCount) + '</div></div>' +
+            '<div><div class="metric-label">' + esc(t.mSteps) + '</div><div class="metric-value">' + esc((state.steps || []).length) + '</div></div>' +
+          '</div>' +
+          renderDiagnostics(state.probeDiagnostics) +
+          (hasChecklist ? renderPluginChecklist(activeList) : '') +
+          (state.applyError ? '<div class="apply-error-banner">' + esc(state.applyError) + '</div>' : '') +
+          (state.selectionSaved && !state.applyError ? '<div class="apply-banner">' + esc(t.appliedNotice) + '</div>' : '');
+        footerLeft =
+          '<button class="btn btn-ghost" id="btnClose">' + esc(t.btnExit) + '</button>' +
+          '<button class="btn btn-secondary" id="btnCopy">' + esc(copied ? t.btnCopied : t.btnReport) + '</button>';
+        footerRight =
+          (hasChecklist ? '<button class="btn btn-secondary" id="btnApply">' + esc(t.btnApply) + '</button>' : '') +
+          (state.selectionSaved ? '<button class="btn btn-secondary" id="btnRelaunch">' + esc(t.btnRelaunch) + '</button>' : '') +
+          '<button class="btn btn-primary" id="btnRestore">' + esc(t.btnRestore) + '</button>';
       } else if (phase === 'baseline_failed') {
         iconKind = 'error';
         bodyHtml =
           '<h1>' + esc(t.baselineFailedTitle) + '</h1>' +
           '<p class="subhint">' + esc(t.baselineFailedHint) + '</p>' +
-          renderSteps(state.steps);
+          renderSteps(state.steps) +
+          renderDiagnostics(state.probeDiagnostics);
         footerLeft =
           '<button class="btn btn-ghost" id="btnClose">' + esc(t.btnExit) + '</button>' +
           '<button class="btn btn-secondary" id="btnCopy">' + esc(copied ? t.btnCopied : t.btnReport) + '</button>';
@@ -883,7 +1080,8 @@ export function renderRecoveryDialogHtml({
         bodyHtml =
           '<h1>' + esc(t.unresolvedTitle) + '</h1>' +
           '<p class="subhint">' + esc(t.unresolvedHint) + '</p>' +
-          renderSteps(state.steps);
+          renderSteps(state.steps) +
+          renderDiagnostics(state.probeDiagnostics);
         footerLeft =
           '<button class="btn btn-ghost" id="btnClose">' + esc(t.btnExit) + '</button>' +
           '<button class="btn btn-secondary" id="btnCopy">' + esc(copied ? t.btnCopied : t.btnReport) + '</button>';
@@ -1028,6 +1226,7 @@ export async function startRecoveryUiServer({
     selectionSaved: false,
     applyError: '',
     diffPreview: '',
+    probeDiagnostics: '',
     report: '',
     backupPath: '',
   };
@@ -1106,7 +1305,13 @@ export async function startRecoveryUiServer({
       state.phase = 'running';
       state.steps = [];
       state.plugins = [];
+      state.culprit = null;
+      state.culprits = [];
       state.selectionSaved = false;
+      state.applyError = '';
+      state.diffPreview = '';
+      state.probeDiagnostics = '';
+      state.report = '';
       sendJson(200, state);
 
       Promise.resolve()
@@ -1130,9 +1335,23 @@ export async function startRecoveryUiServer({
           if (outcome && outcome.baselineFailed) {
             state.phase = 'baseline_failed';
             state.report = outcome.report || '';
+            state.probeDiagnostics = outcome.probeDiagnostics || '';
             state.culprit = null;
             state.culprits = [];
             state.plugins = [];
+          } else if (outcome && outcome.partial) {
+            state.phase = 'partial';
+            state.culprit = null;
+            state.culprits = culpritList;
+            state.preservedCount = outcome.preservedCount;
+            state.totalPlugins = outcome.totalPlugins;
+            state.plugins = pluginList;
+            state.probeDiagnostics = outcome.probeDiagnostics || '';
+            state.selectionSaved = false;
+            state.applyError = '';
+            state.diffPreview = '';
+            state.report = outcome.report || '';
+            state.backupPath = '';
           } else if (outcome && (culpritList.length > 0 || pluginList.length > 0)) {
             state.phase = 'resolved';
             state.culprit = culpritList[0] || null;
@@ -1142,11 +1361,13 @@ export async function startRecoveryUiServer({
             state.plugins = pluginList;
             state.selectionSaved = Boolean(outcome.selectionSaved);
             state.applyError = '';
+            state.probeDiagnostics = '';
             state.diffPreview = outcome.diffPreview || '';
             state.report = outcome.report || '';
             state.backupPath = outcome.backupPath || '';
           } else {
             state.phase = 'unresolved';
+            state.probeDiagnostics = outcome?.probeDiagnostics || '';
             state.report = outcome?.report || '';
           }
         })

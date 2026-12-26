@@ -36,9 +36,11 @@ export {
   normalizeSpawnInvocation,
   probeHealthUrl,
   runAutoProbeProcess,
+  snapshotHostCrashLogs,
 } from './anomaly-detector.mjs';
 
 export {
+  buildAppWindowSpec,
   openLocalUrl,
   renderRecoveryDialogHtml,
   startRecoveryUiServer,

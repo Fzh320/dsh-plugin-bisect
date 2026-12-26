@@ -10,12 +10,14 @@ import {
   buildIssueReport,
   createBisectSession,
   extractErrorHints,
+  redactReportText,
   runPreflight,
 } from './bisect-engine.mjs';
 import {
   inspectProbeResult,
   normalizeSpawnInvocation,
   runAutoProbeProcess,
+  snapshotHostCrashLogs,
 } from './anomaly-detector.mjs';
 import {
   buildGuardLauncherSpec,
@@ -380,10 +382,83 @@ function appendBoundedTail(current, chunkStr, maxChars = 65536) {
   return combined.length > maxChars ? combined.slice(-maxChars) : combined;
 }
 
+const ISOLATED_ROOT_SKIP = new Set([
+  'profiles',
+  'electron-userdata',
+  'logs',
+  'cache',
+  'Cache',
+  'GPUCache',
+  'Code Cache',
+  'Crashpad',
+  'Cookies',
+  'Local Storage',
+  'Session Storage',
+  'SingletonLock',
+  'SingletonCookie',
+  'SingletonSocket',
+  'lockfile',
+  '.git',
+  'tmp',
+  'bisect-guard.json',
+  'bisect-watchdog.log',
+]);
+
 export function createIsolatedDshHome({ sourceDshHome, profile, yaml }) {
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-'));
   const targetProfileDir = path.join(tempHome, 'profiles', profile);
   fs.mkdirSync(targetProfileDir, { recursive: true });
+
+  // Share safe root-level DSH entries (e.g. bundles, plugins, shared configs) without touching the real home
+  if (sourceDshHome && fs.existsSync(sourceDshHome)) {
+    try {
+      for (const entry of fs.readdirSync(sourceDshHome, { withFileTypes: true })) {
+        if (
+          ISOLATED_ROOT_SKIP.has(entry.name) ||
+          entry.name.startsWith('cordis.patch.yml.bak-') ||
+          entry.name.endsWith('.bak')
+        ) {
+          continue;
+        }
+        const srcPath = path.join(sourceDshHome, entry.name);
+        const destPath = path.join(tempHome, entry.name);
+        let stat;
+        try {
+          stat = fs.statSync(srcPath);
+        } catch {
+          // Skip broken symlinks or unreadable entries safely
+          continue;
+        }
+        if (stat.isDirectory()) {
+          if (entry.name === 'node_modules' || entry.name === 'bundles' || entry.name === 'plugins') {
+            try {
+              fs.symlinkSync(
+                srcPath,
+                destPath,
+                process.platform === 'win32' ? 'junction' : 'dir',
+              );
+              continue;
+            } catch {
+              // Fall back to copy if symlink/junction is disallowed
+            }
+          }
+          try {
+            copyDirSyncRecursive(srcPath, destPath);
+          } catch {
+            // ignore unreadable optional root folder
+          }
+        } else if (stat.isFile()) {
+          try {
+            fs.copyFileSync(srcPath, destPath);
+          } catch {
+            // ignore unreadable optional root file
+          }
+        }
+      }
+    } catch {
+      // ignore if root home cannot be enumerated
+    }
+  }
 
   const sourceProfileDir = path.join(sourceDshHome, 'profiles', profile);
   if (fs.existsSync(sourceProfileDir)) {
@@ -391,7 +466,12 @@ export function createIsolatedDshHome({ sourceDshHome, profile, yaml }) {
       if (
         entry.name === PATCH_FILENAME ||
         entry.name.startsWith(BAK_PREFIX) ||
-        entry.name === 'logs'
+        entry.name === 'logs' ||
+        entry.name === 'electron-userdata' ||
+        entry.name === 'SingletonLock' ||
+        entry.name === 'SingletonCookie' ||
+        entry.name === 'SingletonSocket' ||
+        entry.name === 'lockfile'
       ) {
         continue;
       }
@@ -495,6 +575,7 @@ function buildProbeRunner({
         dshHome: isolated.tempHome,
         cmdArgs,
       });
+      const initialCrashMtimes = snapshotHostCrashLogs(crashLogDirs);
       const result = checkCmd
         ? await runAutoProbeProcess({
             command: checkCmd,
@@ -505,6 +586,7 @@ function buildProbeRunner({
             healthUrl,
             crashLogDirs,
             sinceMs: probeStartedAt,
+            initialCrashMtimes,
           })
         : await runAutoProbeProcess({
             command: cmdArgs[0],
@@ -515,13 +597,17 @@ function buildProbeRunner({
             healthUrl,
             crashLogDirs,
             sinceMs: probeStartedAt,
+            initialCrashMtimes,
           });
+      const displayCmd = checkCmd || (Array.isArray(cmdArgs) ? cmdArgs.join(' ') : '');
+      const rawOutput = [result.stderr, result.stdout, result.output].filter(Boolean).join('\n').trim();
       return {
         ok: result.ok,
         code: result.code,
         reasons: result.reasons,
         summary: result.summary,
-        output: result.output,
+        output: rawOutput ? rawOutput.slice(-1200) : '',
+        command: displayCmd,
       };
     } finally {
       isolated.cleanup();
@@ -604,6 +690,150 @@ export async function runAutoBisect({
     return kept;
   };
 
+  const formatProbeDiagnostics = (probe) => {
+    if (!probe) return '';
+    const lines = [];
+    if (probe.command) lines.push(`cmd: ${probe.command}`);
+    if (probe.code !== undefined && probe.code !== null) lines.push(`exit_code: ${probe.code}`);
+    if (probe.summary) {
+      lines.push(`summary: ${probe.summary}`);
+    } else if (Array.isArray(probe.reasons) && probe.reasons.length > 0) {
+      const reasonText = probe.reasons
+        .map((r) => (typeof r === 'string' ? r : `${r.kind}${r.detail ? `: ${r.detail}` : ''}`))
+        .join(' | ');
+      if (reasonText) lines.push(`summary: ${reasonText}`);
+    }
+    const outTail = String(probe.output || '').trim().slice(-900);
+    if (outTail) lines.push(`output:\n${outTail}`);
+    return redactReportText(lines.join('\n'));
+  };
+
+  const makePartialResult = (partialEntries, history, lastProbe) => {
+    const uniqueEntries = [];
+    const seen = new Set();
+    for (const entry of partialEntries) {
+      if (entry && !seen.has(entry.id)) {
+        seen.add(entry.id);
+        uniqueEntries.push(entry);
+      }
+    }
+    const partialCulpritIds = uniqueEntries.map((e) => e.id);
+    return {
+      outcome: 'partial',
+      culprit: null,
+      culprits: [],
+      culpritIds: [],
+      partialCulprits: uniqueEntries,
+      partialCulpritIds,
+      patchedYaml: yaml,
+      totalPlugins: active.length,
+      preservedCount: active.length,
+      history,
+      diff: [],
+      probeDiagnostics: formatProbeDiagnostics(lastProbe),
+      preflight,
+    };
+  };
+
+  // Strict final verification gate: NEVER return outcome 'found' unless disabling
+  // the exact final minimalIds set actually passed a full startup verification.
+  const sameIdSet = (a, b) => {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    const setB = new Set(b);
+    return a.every((id) => setB.has(id));
+  };
+
+  const finalizeFoundResult = async (
+    candidateIds,
+    history,
+    { alreadyVerifiedIds = null, knownPassing = true } = {},
+  ) => {
+    const dedupedIds = Array.from(new Set(candidateIds.filter((id) => testableById.has(id))));
+
+    // When exiting multi-culprit search without a passing retest (e.g. hit maxCulprits or
+    // exhausted candidates), check the full deduped set FIRST before pruning so we never
+    // waste probes or drop real suspects from partialCulpritIds.
+    if (!knownPassing) {
+      const preVerifyStep = history.length + 1;
+      const preProbe = await runner({
+        yaml: setDisabledPluginsInYaml(yaml, dedupedIds),
+        disabledIds: dedupedIds,
+        enabledIds: active.filter((p) => !dedupedIds.includes(p.id)).map((p) => p.id),
+        stepNumber: preVerifyStep,
+        finalVerify: true,
+      });
+      emitStep({
+        stepNumber: preVerifyStep,
+        maxSteps: preVerifyStep,
+        enabledCount: Math.max(0, active.length - dedupedIds.length),
+        disabledCount: dedupedIds.length,
+        ok: preProbe.ok,
+        reasons: preProbe.reasons || [],
+        summary: preProbe.summary || '',
+        finalVerify: true,
+      });
+      history.push({
+        step: preVerifyStep,
+        verdict: preProbe.ok ? 'final_verify_ok' : 'final_verify_failed',
+        testedEnabledIds: active.filter((p) => !dedupedIds.includes(p.id)).map((p) => p.id),
+        testedDisabledIds: dedupedIds,
+        remainingCount: 0,
+      });
+      if (!preProbe.ok) {
+        return makePartialResult(
+          dedupedIds.map((id) => testableById.get(id)).filter(Boolean),
+          history,
+          preProbe,
+        );
+      }
+      alreadyVerifiedIds = dedupedIds;
+    }
+
+    const minimalIds = await pruneRedundant(dedupedIds, history);
+    if (alreadyVerifiedIds && sameIdSet(minimalIds, alreadyVerifiedIds)) {
+      return makeFoundResult(
+        minimalIds.map((id) => testableById.get(id)).filter(Boolean),
+        history,
+      );
+    }
+    const verifyStep = history.length + 1;
+    const finalProbe = await runner({
+      yaml: setDisabledPluginsInYaml(yaml, minimalIds),
+      disabledIds: minimalIds,
+      enabledIds: active.filter((p) => !minimalIds.includes(p.id)).map((p) => p.id),
+      stepNumber: verifyStep,
+      finalVerify: true,
+    });
+    emitStep({
+      stepNumber: verifyStep,
+      maxSteps: verifyStep,
+      enabledCount: Math.max(0, active.length - minimalIds.length),
+      disabledCount: minimalIds.length,
+      ok: finalProbe.ok,
+      reasons: finalProbe.reasons || [],
+      summary: finalProbe.summary || '',
+      finalVerify: true,
+    });
+    history.push({
+      step: verifyStep,
+      verdict: finalProbe.ok ? 'final_verify_ok' : 'final_verify_failed',
+      testedEnabledIds: active.filter((p) => !minimalIds.includes(p.id)).map((p) => p.id),
+      testedDisabledIds: minimalIds,
+      remainingCount: 0,
+    });
+    if (!finalProbe.ok) {
+      return makePartialResult(
+        minimalIds.map((id) => testableById.get(id)).filter(Boolean),
+        history,
+        finalProbe,
+      );
+    }
+    return makeFoundResult(
+      minimalIds.map((id) => testableById.get(id)).filter(Boolean),
+      history,
+    );
+  };
+
   // Layer 1: Fast path for single OR multiple direct suspects named in crash logs
   const directSuspects = preflight.directSuspectIds
     .filter((id) => testableById.has(id));
@@ -636,11 +866,7 @@ export async function runAutoBisect({
           remainingCount: directSuspects.length,
         },
       ];
-      const minimalIds = await pruneRedundant(directSuspects, history);
-      return makeFoundResult(
-        minimalIds.map((id) => testableById.get(id)).filter(Boolean),
-        history,
-      );
+      return finalizeFoundResult(directSuspects, history, { alreadyVerifiedIds: directSuspects });
     }
   }
 
@@ -745,6 +971,7 @@ export async function runAutoBisect({
         preservedCount: active.length,
         history: combinedHistory,
         diff: [],
+        probeDiagnostics: formatProbeDiagnostics(baselineProbe),
         preflight,
       };
     }
@@ -816,20 +1043,12 @@ export async function runAutoBisect({
         remainingCount: remainingIds.length,
       });
       if (retest.ok) {
-        const minimalIds = await pruneRedundant(confirmedIds, combinedHistory);
-        return makeFoundResult(
-          minimalIds.map((id) => testableById.get(id)).filter(Boolean),
-          combinedHistory,
-        );
+        return finalizeFoundResult(confirmedIds, combinedHistory, { knownPassing: true });
       }
     }
 
     if (confirmedIds.length > 0) {
-      const minimalIds = await pruneRedundant(confirmedIds, combinedHistory);
-      return makeFoundResult(
-        minimalIds.map((id) => testableById.get(id)).filter(Boolean),
-        combinedHistory,
-      );
+      return finalizeFoundResult(confirmedIds, combinedHistory, { knownPassing: false });
     }
   }
 
@@ -1077,12 +1296,39 @@ export async function runGuardMode({
               baselineFailed: true,
               culprit: null,
               culprits: [],
+              probeDiagnostics: result.probeDiagnostics || '',
               report: buildIssueReport({
                 culprit: null,
                 totalPlugins: result.totalPlugins,
                 preservedCount: result.totalPlugins,
                 history: result.history,
                 errorLog,
+                probeDiagnostics: result.probeDiagnostics || '',
+                sourceLabel: source.sourceLabel,
+                lang,
+              }),
+            };
+          }
+          if (result.outcome === 'partial') {
+            const partialIds = Array.isArray(result.partialCulpritIds) ? result.partialCulpritIds : [];
+            const plugins = buildUiPlugins(source.yaml, new Set(partialIds));
+            return {
+              partial: true,
+              culprit: null,
+              culprits: partialIds,
+              preservedCount: Math.max(0, result.totalPlugins - partialIds.length),
+              totalPlugins: result.totalPlugins,
+              plugins,
+              probeDiagnostics: result.probeDiagnostics || '',
+              selectionSaved: false,
+              diffPreview: '',
+              report: buildIssueReport({
+                culprit: null,
+                totalPlugins: result.totalPlugins,
+                preservedCount: Math.max(0, result.totalPlugins - partialIds.length),
+                history: result.history,
+                errorLog,
+                probeDiagnostics: result.probeDiagnostics || '',
                 sourceLabel: source.sourceLabel,
                 lang,
               }),
@@ -1182,11 +1428,11 @@ export async function runGuardMode({
       if (state.phase === 'restored') {
         return { exitCode: 0, action: 'restored', backupPath: state.backupPath || null };
       }
-      if (state.culprit) {
+      if (state.culprit || state.selectionSaved) {
         return {
           exitCode: 0,
-          action: dryRun ? 'dry_run' : 'disabled_culprit',
-          culprit: state.culprit,
+          action: dryRun ? 'dry_run' : (state.culprit ? 'disabled_culprit' : 'disabled_selection'),
+          culprit: state.culprit || undefined,
           backupPath: state.backupPath || null,
           report: state.report || undefined,
         };
@@ -1245,12 +1491,37 @@ export async function runGuardMode({
 
     if (result.outcome !== 'found' || !result.culprit) {
       if (json) {
-        io.write(JSON.stringify({ status: 'unresolved', action: 'none', fallbackRecommended: true, ...result }));
+        const status =
+          result.outcome === 'partial'
+            ? 'partial'
+            : result.outcome === 'baseline_failed'
+              ? 'baseline_failed'
+              : 'unresolved';
+        io.write(JSON.stringify({ status, action: 'none', fallbackRecommended: true, ...result }));
+      } else if (result.outcome === 'partial') {
+        const ids = (result.partialCulpritIds || []).join(', ');
+        io.write(
+          lang === 'en'
+            ? `\nPartial culprits found (${ids || 'unknown'}), but final startup verification still failed. Original profile was left untouched.`
+            : `\n仅定位到部分嫌疑插件（${ids || '未知'}），但最终启动验证仍未通过，原配置未改动。`,
+        );
+        if (result.probeDiagnostics) {
+          io.write(`\n--- ${lang === 'en' ? 'Probe diagnostics' : '探针诊断摘要'} ---\n${result.probeDiagnostics}`);
+        }
+      } else if (result.outcome === 'baseline_failed') {
+        io.write(
+          lang === 'en'
+            ? '\nStartup still fails with all third-party plugins disabled. Original profile was left untouched.'
+            : '\n禁用全部第三方插件后仍无法启动，原配置未改动。',
+        );
+        if (result.probeDiagnostics) {
+          io.write(`\n--- ${lang === 'en' ? 'Probe diagnostics' : '探针诊断摘要'} ---\n${result.probeDiagnostics}`);
+        }
       } else {
         io.write(copy.noCulprit);
         if (copy.fallbackHint) io.write(copy.fallbackHint);
       }
-      return { exitCode: initial.code, action: 'unresolved', result };
+      return { exitCode: initial.code, action: result.outcome || 'unresolved', result };
     }
 
     let backupPath = null;
@@ -1475,7 +1746,7 @@ export async function openSetupUi({
     platform,
     openBrowser,
     cliPath: CLI_ENTRY_PATH,
-    version: '0.4.4',
+    version: '0.4.5',
     getDoctorSummary: () =>
       runDoctor({ dshHome: target.dshHome, profile: target.profile, lang }),
     buildLauncherPreview: (opts) => buildGuardLauncherSpec(opts),
@@ -1831,15 +2102,42 @@ export async function main(argv = process.argv.slice(2)) {
                   baselineFailed: true,
                   culprit: null,
                   culprits: [],
+                  probeDiagnostics: bisectRes.probeDiagnostics || '',
                   report: buildIssueReport({
                     culprit: null,
                     totalPlugins: bisectRes.totalPlugins,
                     preservedCount: bisectRes.totalPlugins,
                     history: bisectRes.history,
                     errorLog: crashLogText,
+                    probeDiagnostics: bisectRes.probeDiagnostics || '',
                     sourceLabel: source.sourceLabel,
                     lang: opts.lang,
                   }),
+                };
+              }
+              if (bisectRes.outcome === 'partial') {
+                const partialIds = Array.isArray(bisectRes.partialCulpritIds) ? bisectRes.partialCulpritIds : [];
+                return {
+                  partial: true,
+                  culprit: null,
+                  culprits: partialIds,
+                  preservedCount: Math.max(0, merged.length - partialIds.length),
+                  totalPlugins: merged.length,
+                  plugins: buildPluginsList(source.yaml, new Set(partialIds)),
+                  probeDiagnostics: bisectRes.probeDiagnostics || '',
+                  selectionSaved: false,
+                  diffPreview: '',
+                  report: buildIssueReport({
+                    culprit: null,
+                    totalPlugins: merged.length,
+                    preservedCount: Math.max(0, merged.length - partialIds.length),
+                    history: bisectRes.history,
+                    errorLog: crashLogText,
+                    probeDiagnostics: bisectRes.probeDiagnostics || '',
+                    sourceLabel: source.sourceLabel,
+                    lang: opts.lang,
+                  }),
+                  backupPath: '',
                 };
               }
               if (bisectRes.outcome === 'found' && bisectRes.culprit) {
@@ -1868,18 +2166,33 @@ export async function main(argv = process.argv.slice(2)) {
                   backupPath: '',
                 };
               }
+              // Probe ran and returned no verified culprit: never fall through to unverified guesses.
+              return {
+                culprit: null,
+                culprits: [],
+                preservedCount: merged.length,
+                totalPlugins: merged.length,
+                plugins: buildPluginsList(source.yaml, new Set()),
+                probeDiagnostics: bisectRes.probeDiagnostics || '',
+                selectionSaved: false,
+                diffPreview: '',
+                report: buildIssueReport({
+                  culprit: null,
+                  totalPlugins: merged.length,
+                  preservedCount: merged.length,
+                  history: bisectRes.history,
+                  errorLog: crashLogText,
+                  probeDiagnostics: bisectRes.probeDiagnostics || '',
+                  sourceLabel: source.sourceLabel,
+                  lang: opts.lang,
+                }),
+                backupPath: '',
+              };
             }
 
             // 2. Fallback when probe process is not runnable: check preflight direct suspects (1 or more)
             const suspects = preflight.directSuspectIds.filter((id) => merged.some((p) => p.id === id));
             if (suspects.length > 0) {
-              const isolated = createIsolatedDshHome({
-                sourceDshHome: target.dshHome,
-                profile: target.profile,
-                yaml: setDisabledPluginsInYaml(source.yaml || '', suspects),
-              });
-              isolated.cleanup();
-
               onStep({
                 stepNumber: 1,
                 maxSteps: 1,
@@ -2089,7 +2402,30 @@ export async function main(argv = process.argv.slice(2)) {
           },
     });
     if (result.outcome !== 'found' || !result.culprit) {
-      process.stdout.write(`${copy.noCulprit}\n`);
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify({ status: result.outcome || 'unresolved', ...result })}\n`);
+      } else if (result.outcome === 'partial') {
+        const ids = (result.partialCulpritIds || []).join(', ');
+        process.stdout.write(
+          opts.lang === 'en'
+            ? `\nPartial culprits found (${ids || 'unknown'}), but final startup verification still failed. Original profile left untouched.\n`
+            : `\n仅定位到部分嫌疑插件（${ids || '未知'}），但最终启动验证仍未通过，原配置未改动。\n`,
+        );
+        if (result.probeDiagnostics) {
+          process.stdout.write(`\n--- ${opts.lang === 'en' ? 'Probe diagnostics' : '探针诊断摘要'} ---\n${result.probeDiagnostics}\n`);
+        }
+      } else if (result.outcome === 'baseline_failed') {
+        process.stdout.write(
+          opts.lang === 'en'
+            ? '\nStartup still fails with all third-party plugins disabled. Original profile left untouched.\n'
+            : '\n禁用全部第三方插件后仍无法启动，原配置未改动。\n',
+        );
+        if (result.probeDiagnostics) {
+          process.stdout.write(`\n--- ${opts.lang === 'en' ? 'Probe diagnostics' : '探针诊断摘要'} ---\n${result.probeDiagnostics}\n`);
+        }
+      } else {
+        process.stdout.write(`${copy.noCulprit}\n`);
+      }
       return 1;
     }
     let backupPath = null;

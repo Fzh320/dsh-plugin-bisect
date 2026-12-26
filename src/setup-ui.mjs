@@ -389,7 +389,7 @@ export function renderSetupDialogHtml({
       btnTestPopup: '预览崩溃弹窗',
       btnClose: '完成退出',
       closedTitle: '配置向导已关闭',
-      closedSub: '你可以关闭此浏览器标签页。',
+      closedSub: '你可以关闭此窗口。',
       noBackup: '无备份',
       pluginsUnit: '个插件',
     };
@@ -412,7 +412,7 @@ export function renderSetupDialogHtml({
       btnTestPopup: 'Preview recovery popup',
       btnClose: 'Done',
       closedTitle: 'Setup wizard closed',
-      closedSub: 'You may close this browser tab.',
+      closedSub: 'You may close this window.',
       noBackup: 'none',
       pluginsUnit: 'plugins',
     };
@@ -480,7 +480,7 @@ export function renderSetupDialogHtml({
               '<circle cx="8" cy="8" r="7" fill="' + (launcher.exists ? '#059669' : '#0f172a') + '"/>' +
               '<path d="M5 8.2L7 10.2L11 6" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>' +
             '</svg>' +
-            '<span>dsh-plugin-bisect · v' + esc(state.version || '0.4.4') + '</span>' +
+            '<span>dsh-plugin-bisect · v' + esc(state.version || '0.4.5') + '</span>' +
           '</div>' +
           '<div class="topbar-right">' +
             '<span class="meta">127.0.0.1 · setup</span>' +
@@ -497,7 +497,7 @@ export function renderSetupDialogHtml({
           '</div>' +
           '<div class="form-grid">' +
             '<div class="row-between">' +
-              '<span style="font-size:12px;font-weight:500;color:#475569">' + esc(t.platformLabel) + '</span>' +
+              '<span style="font-size:12px;font-weight:500;color:var(--ink-secondary)">' + esc(t.platformLabel) + '</span>' +
               '<div class="segmented" role="group" aria-label="' + esc(t.platformLabel) + '">' +
                 ['win32', 'darwin', 'linux'].map((p) => {
                   const lbl = p === 'win32' ? 'Windows' : p === 'darwin' ? 'macOS' : 'Linux';
@@ -596,7 +596,7 @@ export async function startSetupUiServer({
   platform = process.platform,
   openBrowser = true,
   cliPath,
-  version = '0.4.4',
+  version = '0.4.5',
   getDoctorSummary,
   buildLauncherPreview = buildGuardLauncherSpec,
   onRestoreBackup,
@@ -846,7 +846,7 @@ export async function startSetupUiServer({
             message:
               lang === 'en'
                 ? `Opened recovery dialog preview at ${previewInfo.url}`
-                : `已在浏览器打开崩溃恢复弹窗预览：${previewInfo.url}`,
+                : `已打开崩溃恢复弹窗预览：${previewInfo.url}`,
           }
         : {
             ok: false,

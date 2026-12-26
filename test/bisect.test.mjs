@@ -12,6 +12,7 @@ import {
   answerBad,
   answerGood,
   answerSkip,
+  buildAppWindowSpec,
   buildGuardLauncherSpec,
   buildIssueReport,
   createBisectSession,
@@ -24,6 +25,7 @@ import {
   maxStepsFor,
   mergeProfilePlugins,
   normalizeSpawnInvocation,
+  openLocalUrl,
   parseCordisPatch,
   probeHealthUrl,
   readGuardConfig,
@@ -691,7 +693,7 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
   // 1. cordis.patch.yml uses root package specifier so DSH 0.2.2-rc.1 loads dsh.client / client.js
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.4.4');
+  assert.equal(pkgJson.version, '0.4.5');
   assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect'/);
   assert.doesNotMatch(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
@@ -1792,5 +1794,339 @@ test('v0.4.4 fixes: root-path client entry, strict Cordis proxy, watchdog lastEr
   assert.match(setupHtml, /0\.4\.4/);
 });
 
+test('v0.4.5 fixes: strict finalVerify & partial outcome, probeDiagnostics, shared isolated root, and standalone --app window', async () => {
+  // 1. P1 fix: maxCulprits truncation while startup still fails returns outcome 'partial' (NOT 'found') and leaves YAML untouched
+  const manyPlugins = Array.from({ length: 10 }, (_, idx) => [
+    `    - id: bad-${idx + 1}`,
+    `      name: 'dsh-bad-${idx + 1}'`,
+  ]).flat();
+  const manyYaml = ['- insert:', "    - id: core-web", "      name: '@deepseek-ai/dsh-web-app'", ...manyPlugins, ''].join('\n');
 
+  const partialRes = await runAutoBisect({
+    yaml: manyYaml,
+    runner: async ({ disabledIds }) => {
+      const disabled = new Set(disabledIds);
+      // Startup only succeeds if ALL 10 bad plugins are disabled (> maxCulprits = 8)
+      const ok = Array.from({ length: 10 }, (_, i) => `bad-${i + 1}`).every((id) => disabled.has(id));
+      return {
+        ok,
+        code: ok ? 0 : 1,
+        command: 'C:\\Users\\alice\\dsh.exe --profile web',
+        reasons: ok ? [] : [{ kind: 'exit_code', detail: 'exit 1' }],
+        output: ok ? 'ready' : 'Error with sk-secret1234567890 at C:\\Users\\alice\\mod.js',
+      };
+    },
+  });
+  assert.equal(partialRes.outcome, 'partial');
+  assert.equal(partialRes.culprit, null);
+  assert.deepEqual(partialRes.culpritIds, []);
+  assert.equal(partialRes.patchedYaml, manyYaml);
+  assert.ok(partialRes.partialCulpritIds.length === 8);
+  assert.ok(partialRes.probeDiagnostics.length > 0);
+  assert.ok(!partialRes.probeDiagnostics.includes('alice'));
+  assert.ok(!partialRes.probeDiagnostics.includes('sk-secret1234567890'));
 
+  // 2. P1 fix: if finalVerify fails after multi-culprit retest/prune, downgrade to 'partial'
+  const pairYaml = [
+    '- insert:',
+    "    - id: core-web",
+    "      name: '@deepseek-ai/dsh-web-app'",
+    '    - id: p1',
+    "      name: 'dsh-p1'",
+    '    - id: p2',
+    "      name: 'dsh-p2'",
+    '    - id: p3',
+    "      name: 'dsh-p3'",
+    '',
+  ].join('\n');
+  let sawFinalVerifyFail = false;
+  const flakyVerifyRes = await runAutoBisect({
+    yaml: pairYaml,
+    runner: async ({ disabledIds, finalVerify }) => {
+      const disabled = new Set(disabledIds);
+      if (finalVerify) {
+        sawFinalVerifyFail = true;
+        return { ok: false, code: 2, reasons: [{ kind: 'exit_code' }], output: 'flaky final verify boom' };
+      }
+      return { ok: disabled.has('p1') && disabled.has('p3') };
+    },
+  });
+  assert.equal(sawFinalVerifyFail, true);
+  assert.equal(flakyVerifyRes.outcome, 'partial');
+  assert.equal(flakyVerifyRes.patchedYaml, pairYaml);
+  assert.match(flakyVerifyRes.probeDiagnostics, /flaky final verify boom/);
+
+  // 3. P1 fix: when finalVerify passes, outcome is 'found'
+  const verifiedFoundRes = await runAutoBisect({
+    yaml: pairYaml,
+    runner: async ({ disabledIds }) => {
+      const disabled = new Set(disabledIds);
+      return { ok: disabled.has('p1') && disabled.has('p3') };
+    },
+  });
+  assert.equal(verifiedFoundRes.outcome, 'found');
+  assert.deepEqual([...verifiedFoundRes.culpritIds].sort(), ['p1', 'p3']);
+
+  // 4. Recovery UI renders partial screen & probeDiagnostics on both partial and baseline_failed phases
+  const partialHtml = renderRecoveryDialogHtml({
+    token: 'tok',
+    lang: 'zh',
+    initialState: {
+      phase: 'partial',
+      partialCulprits: ['p1', 'p2'],
+      probeDiagnostics: 'exit=1\nstderr: mock crash',
+      plugins: [
+        { id: 'p1', name: 'dsh-p1', protected: false, disabled: true },
+        { id: 'p2', name: 'dsh-p2', protected: false, disabled: false },
+      ],
+    },
+  });
+  assert.match(partialHtml, /仅定位到部分嫌疑/);
+  assert.match(partialHtml, /mock crash/);
+
+  const baseFailedHtml = renderRecoveryDialogHtml({
+    token: 'tok',
+    lang: 'zh',
+    initialState: {
+      phase: 'baseline_failed',
+      probeDiagnostics: 'exit=127\ncommand: dsh.exe',
+    },
+  });
+  assert.match(baseFailedHtml, /exit=127/);
+
+  const uiPartial = await startRecoveryUiServer({
+    openBrowser: false,
+    onAutoBisect: async () => ({
+      partial: true,
+      partialCulprits: ['p1'],
+      probeDiagnostics: 'exit=1\ndetail',
+      plugins: [{ id: 'p1', name: 'dsh-p1', protected: false, disabled: false }],
+    }),
+  });
+  try {
+    await fetch(`${uiPartial.url}api/auto-bisect`, {
+      method: 'POST',
+      headers: { 'X-Bisect-Token': uiPartial.token },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const st = await (await fetch(`${uiPartial.url}api/state`, { headers: { 'X-Bisect-Token': uiPartial.token } })).json();
+    assert.equal(st.phase, 'partial');
+    assert.match(st.probeDiagnostics, /exit=1/);
+  } finally {
+    await uiPartial.close();
+  }
+
+  // 5. createIsolatedDshHome shares safe root entries while skipping stateful/sensitive dirs & files
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v045-iso-'));
+  try {
+    fs.mkdirSync(path.join(tmpHome, 'profiles', 'web'), { recursive: true });
+    fs.mkdirSync(path.join(tmpHome, 'bundles', 'demo-bundle'), { recursive: true });
+    fs.mkdirSync(path.join(tmpHome, 'electron-userdata', 'logs'), { recursive: true });
+    fs.mkdirSync(path.join(tmpHome, 'logs'), { recursive: true });
+    fs.writeFileSync(path.join(tmpHome, 'settings.json'), '{"ok":true}', 'utf8');
+    fs.writeFileSync(path.join(tmpHome, 'bundles', 'demo-bundle', 'index.js'), 'export default {};', 'utf8');
+    fs.writeFileSync(path.join(tmpHome, 'bisect-guard.json'), '{"enabled":true}', 'utf8');
+    fs.writeFileSync(path.join(tmpHome, 'bisect-watchdog.log'), 'log', 'utf8');
+    fs.writeFileSync(path.join(tmpHome, 'cordis.patch.yml.bak-123'), 'bak', 'utf8');
+
+    const isolated = createIsolatedDshHome({ sourceDshHome: tmpHome, profile: 'web', yaml: pairYaml });
+    try {
+      assert.equal(fs.existsSync(path.join(isolated.tempHome, 'bundles', 'demo-bundle', 'index.js')), true);
+      assert.equal(fs.existsSync(path.join(isolated.tempHome, 'settings.json')), true);
+      assert.equal(fs.existsSync(path.join(isolated.tempHome, 'electron-userdata')), false);
+      assert.equal(fs.existsSync(path.join(isolated.tempHome, 'logs')), false);
+      assert.equal(fs.existsSync(path.join(isolated.tempHome, 'bisect-guard.json')), false);
+      assert.equal(fs.existsSync(path.join(isolated.tempHome, 'bisect-watchdog.log')), false);
+      assert.equal(fs.existsSync(path.join(isolated.tempHome, 'cordis.patch.yml.bak-123')), false);
+    } finally {
+      isolated.cleanup();
+    }
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+
+  // 6. buildAppWindowSpec builds standalone --app window specs for win32/darwin/linux and rejects missing/non-loopback
+  const winSpec = buildAppWindowSpec('http://127.0.0.1:41234/', {
+    platform: 'win32',
+    env: { 'ProgramFiles(x86)': 'C:\\Program Files (x86)' },
+    tempDir: 'C:\\Temp',
+    existsSync: (p) => p.includes('msedge.exe'),
+  });
+  assert.equal(winSpec?.browser, 'edge');
+  assert.ok(winSpec?.args.includes('--app=http://127.0.0.1:41234/'));
+  assert.ok(winSpec?.args.includes('--new-window'));
+
+  const macSpec = buildAppWindowSpec('http://127.0.0.1:41234/', {
+    platform: 'darwin',
+    existsSync: (p) => p.includes('Google Chrome'),
+  });
+  assert.equal(macSpec?.browser, 'chrome');
+  assert.ok(macSpec?.args.includes('--app=http://127.0.0.1:41234/'));
+
+  const linuxSpec = buildAppWindowSpec('http://127.0.0.1:41234/', {
+    platform: 'linux',
+    env: { PATH: '/usr/local/bin:/usr/bin' },
+    existsSync: (p) => p === '/usr/bin/chromium',
+  });
+  assert.equal(linuxSpec?.browser, 'chromium');
+  assert.ok(linuxSpec?.args.includes('--app=http://127.0.0.1:41234/'));
+
+  assert.equal(
+    buildAppWindowSpec('http://127.0.0.1:41234/', { platform: 'linux', existsSync: () => false }),
+    null,
+  );
+  assert.equal(
+    buildAppWindowSpec('https://example.com/', { platform: 'darwin', existsSync: () => true }),
+    null,
+  );
+});
+
+test('v0.4.5 re-audit fixes: non-truncated report diagnostics, stale crash-log isolation, async app-window fallback, no premature prune, dark-mode setup, and CLI diagnostics', async () => {
+  // 1. buildIssueReport keeps probeDiagnostics even when errorLog exceeds 500 chars
+  const longError = 'E'.repeat(1500);
+  const fullReport = buildIssueReport({
+    culprit: null,
+    totalPlugins: 15,
+    preservedCount: 15,
+    history: [{ step: 1 }],
+    errorLog: longError,
+    probeDiagnostics: 'cmd: dsh.exe\nexit_code: 1\noutput:\nport 3000 in use at C:\\Users\\alice\\app',
+    lang: 'zh',
+  });
+  assert.match(fullReport, /探针诊断摘要/);
+  assert.match(fullReport, /port 3000 in use/);
+  assert.ok(!fullReport.includes('alice'));
+  assert.match(fullReport, /未改动原配置/);
+
+  // 2. runAutoProbeProcess ignores pre-existing crash-*-host.log written right before probe start
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v045-reaudit-'));
+  try {
+    const logsDir = path.join(tmpRoot, 'electron-userdata', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const oldLog = path.join(logsDir, 'crash-2026-12-26T00-00-00-host.log');
+    fs.writeFileSync(oldLog, 'dsh desktop host exited with 1: old-plugin: stale crash\n', 'utf8');
+
+    const cleanProbe = await runAutoProbeProcess({
+      command: process.execPath,
+      args: ['-e', 'console.log("healthy probe");'],
+      crashLogDirs: [logsDir],
+      timeoutMs: 5000,
+    });
+    assert.equal(cleanProbe.ok, true);
+
+    // A NEW crash log written during the probe MUST still fail it
+    const newCrashProbe = await runAutoProbeProcess({
+      command: process.execPath,
+      args: [
+        '-e',
+        `const fs=require('fs'),p=require('path');fs.writeFileSync(p.join(${JSON.stringify(logsDir)},'crash-2026-12-26T00-00-01-host.log'),'dsh desktop host exited with 1: new-bad: boom\\n');setTimeout(()=>{},4000);`,
+      ],
+      crashLogDirs: [logsDir],
+      crashPollIntervalMs: 60,
+      timeoutMs: 5000,
+    });
+    assert.equal(newCrashProbe.ok, false);
+    assert.ok(newCrashProbe.reasons.some((r) => r.kind === 'desktop_host_exit'));
+
+    // 3. createIsolatedDshHome skips lock/cache/cookie artifacts and survives broken symlinks
+    const dshHome = path.join(tmpRoot, 'dsh-home');
+    const profileDir = path.join(dshHome, 'profiles', 'web');
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.writeFileSync(path.join(dshHome, 'SingletonLock'), 'lock', 'utf8');
+    fs.writeFileSync(path.join(dshHome, 'Cookies'), 'cookies', 'utf8');
+    fs.writeFileSync(path.join(profileDir, 'lockfile'), 'lock', 'utf8');
+    fs.symlinkSync(path.join(tmpRoot, 'does-not-exist'), path.join(dshHome, 'broken-link'));
+    const iso = createIsolatedDshHome({ sourceDshHome: dshHome, profile: 'web', yaml: '- insert:\n' });
+    try {
+      assert.equal(fs.existsSync(path.join(iso.tempHome, 'SingletonLock')), false);
+      assert.equal(fs.existsSync(path.join(iso.tempHome, 'Cookies')), false);
+      assert.equal(fs.existsSync(path.join(iso.tempHome, 'broken-link')), false);
+      assert.equal(fs.existsSync(path.join(iso.tempHome, 'profiles', 'web', 'lockfile')), false);
+    } finally {
+      iso.cleanup();
+    }
+
+    // 4. openLocalUrl catches async error on appChild and falls back to default browser without throwing
+    const spawnedCalls = [];
+    const okLaunch = openLocalUrl('http://127.0.0.1:45678/', {
+      platform: 'linux',
+      appWindowSpec: { browser: 'chromium', command: '/bad/chromium', args: ['--app=http://127.0.0.1:45678/'] },
+      spawnFn: (cmd, args) => {
+        spawnedCalls.push({ cmd, args });
+        const listeners = new Map();
+        return {
+          on(ev, fn) {
+            listeners.set(ev, fn);
+            if (ev === 'error' && cmd === '/bad/chromium') {
+              queueMicrotask(() => fn(new Error('ENOENT')));
+            }
+          },
+          unref() {},
+        };
+      },
+    });
+    assert.equal(okLaunch, true);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(spawnedCalls.length, 2);
+    assert.equal(spawnedCalls[0].cmd, '/bad/chromium');
+    assert.equal(spawnedCalls[1].cmd, 'xdg-open');
+
+    // 5. Partial multi-culprit exit checks full set FIRST without running wasted pruneCheck probes
+    const manyPlugins = Array.from({ length: 10 }, (_, idx) => [
+      `    - id: bad-${idx + 1}`,
+      `      name: 'dsh-bad-${idx + 1}'`,
+    ]).flat();
+    const manyYaml = ['- insert:', "    - id: core-web", "      name: '@deepseek-ai/dsh-web-app'", ...manyPlugins, ''].join('\n');
+    let pruneCalls = 0;
+    const partialNoPrune = await runAutoBisect({
+      yaml: manyYaml,
+      runner: async ({ disabledIds, pruneCheck }) => {
+        if (pruneCheck) pruneCalls += 1;
+        const ok = Array.from({ length: 10 }, (_, i) => `bad-${i + 1}`).every((id) => disabledIds.includes(id));
+        return { ok, code: ok ? 0 : 1, reasons: ok ? [] : [{ kind: 'exit_code', detail: 'exit 1' }] };
+      },
+    });
+    assert.equal(partialNoPrune.outcome, 'partial');
+    assert.equal(pruneCalls, 0);
+    assert.equal(partialNoPrune.partialCulpritIds.length, 8);
+    assert.match(partialNoPrune.probeDiagnostics, /summary: exit_code: exit 1/);
+
+    // 6. Recovery UI renders visible diagnostics heading (not just title attribute) and setup UI fixes dark-mode color + window copy
+    const recHtml = renderRecoveryDialogHtml({
+      token: 'tok',
+      lang: 'zh',
+      initialState: { phase: 'baseline_failed', probeDiagnostics: 'cmd: dsh\nexit_code: 1' },
+    });
+    assert.match(recHtml, /class="diag-section"/);
+    assert.match(recHtml, /class="diag-label"/);
+    assert.match(recHtml, /探针诊断摘要/);
+
+    const setupHtml = renderSetupDialogHtml({
+      token: 'tok',
+      lang: 'zh',
+      initialState: { version: '0.4.5', launcher: { exists: false } },
+    });
+    assert.doesNotMatch(setupHtml, /color:#475569/);
+    assert.doesNotMatch(setupHtml, /浏览器标签页/);
+    assert.match(setupHtml, /你可以关闭此窗口/);
+
+    // 7. Non-UI CLI runGuardMode outputs baseline_failed probeDiagnostics instead of dropping it
+    fs.writeFileSync(path.join(profileDir, 'cordis.patch.yml'), manyYaml, 'utf8');
+    const lines = [];
+    const cliBaseFail = await runGuardMode({
+      cmdArgs: [process.execPath, '-e', 'process.exit(1)'],
+      dshHome,
+      profile: 'web',
+      nonInteractiveChoice: '1',
+      lang: 'zh',
+      launchRunner: async () => ({ code: 1, stderr: 'boot boom' }),
+      probeRunner: async () => ({ ok: false, code: 42, command: 'mock-dsh', summary: 'exit_code: 42', output: 'real probe stderr' }),
+      io: { write: (l) => lines.push(l), prompt: async () => '1', close: () => {} },
+    });
+    assert.equal(cliBaseFail.action, 'baseline_failed');
+    assert.match(lines.join('\n'), /探针诊断摘要/);
+    assert.match(lines.join('\n'), /real probe stderr/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

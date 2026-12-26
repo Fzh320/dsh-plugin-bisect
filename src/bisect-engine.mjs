@@ -341,11 +341,13 @@ export function buildIssueReport({
   preservedCount,
   history = [],
   errorLog = '',
+  probeDiagnostics = '',
   dshVersion = 'unknown',
   sourceLabel = 'cordis.patch.yml',
   lang = 'en',
 }) {
-  const safeError = redactReportText(errorLog.trim().slice(0, 500));
+  const safeError = redactReportText(String(errorLog || '').trim().slice(0, 500));
+  const safeDiag = redactReportText(String(probeDiagnostics || '').trim().slice(-1200));
   const lines =
     lang === 'zh'
       ? [
@@ -354,9 +356,10 @@ export function buildIssueReport({
           `- **DSH 版本**：${dshVersion}`,
           `- **配置来源**：\`${redactReportText(sourceLabel)}\``,
           `- **定位插件**：\`${culprit?.id || '未确定'}\`${culprit?.name && culprit.name !== culprit.id ? `（${culprit.name}）` : ''}`,
-          `- **排查结果**：共 ${totalPlugins} 个插件，仅需禁用上述 1 个，已保留其余 ${preservedCount} 个插件与配置`,
+          `- **排查结果**：${culprit ? `共 ${totalPlugins} 个插件，仅需禁用上述 1 个，已保留其余 ${preservedCount} 个插件与配置` : `共 ${totalPlugins} 个插件，未改动原配置`}`,
           `- **二分步数**：${history.length} 步`,
           ...(safeError ? ['', '**脱敏错误摘要**', '```text', safeError, '```'] : []),
+          ...(safeDiag ? ['', '**探针诊断摘要**', '```text', safeDiag, '```'] : []),
           '',
           '（本地路径与密钥已自动脱敏）',
         ]
@@ -366,9 +369,10 @@ export function buildIssueReport({
           `- **DSH version**: ${dshVersion}`,
           `- **Source**: \`${redactReportText(sourceLabel)}\``,
           `- **Isolated plugin**: \`${culprit?.id || 'unresolved'}\`${culprit?.name && culprit.name !== culprit.id ? ` (${culprit.name})` : ''}`,
-          `- **Preserved**: ${preservedCount} of ${totalPlugins} plugins and all profile settings kept intact`,
+          `- **Preserved**: ${culprit ? `${preservedCount} of ${totalPlugins} plugins and all profile settings kept intact` : `${totalPlugins} plugins checked; original profile untouched`}`,
           `- **Bisect steps**: ${history.length}`,
           ...(safeError ? ['', '**Redacted error excerpt**', '```text', safeError, '```'] : []),
+          ...(safeDiag ? ['', '**Probe diagnostics**', '```text', safeDiag, '```'] : []),
           '',
           '_Local user paths and credentials were automatically redacted._',
         ];
