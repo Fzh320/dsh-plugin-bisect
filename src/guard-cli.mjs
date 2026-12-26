@@ -9,6 +9,7 @@ import {
   answerGood,
   buildIssueReport,
   createBisectSession,
+  extractErrorHints,
   runPreflight,
 } from './bisect-engine.mjs';
 import {
@@ -16,7 +17,7 @@ import {
   normalizeSpawnInvocation,
   runAutoProbeProcess,
 } from './anomaly-detector.mjs';
-import { createGuardLauncher, removeGuardLauncher } from './launcher.mjs';
+import { createGuardLauncher, getGuardLauncherStatus, removeGuardLauncher } from './launcher.mjs';
 import {
   isSelfBisectPlugin,
   mergeProfilePlugins,
@@ -286,28 +287,92 @@ function copyDirSyncRecursive(srcDir, destDir) {
   }
 }
 
-export function readRecentHostCrashLog({ dshHome, sinceMs = 0 } = {}) {
-  if (!dshHome) return null;
-  const candidateDirs = [
-    path.join(dshHome, 'electron-userdata', 'logs'),
-    path.join(dshHome, 'logs'),
-  ];
+export function resolveCrashLogDirs({ dshHome, cmdArgs = [], extraDirs = [] } = {}) {
+  const dirs = new Set();
+  const add = (dirPath) => {
+    if (dirPath && typeof dirPath === 'string') {
+      dirs.add(path.resolve(dirPath));
+    }
+  };
+
+  if (dshHome) {
+    add(path.join(dshHome, 'electron-userdata', 'logs'));
+    add(path.join(dshHome, 'logs'));
+    const parent = path.dirname(path.resolve(dshHome));
+    if (parent && parent !== path.resolve(dshHome)) {
+      add(path.join(parent, 'electron-userdata', 'logs'));
+    }
+  }
+
+  if (Array.isArray(cmdArgs) && cmdArgs.length > 0 && cmdArgs[0]) {
+    const exe = String(cmdArgs[0]);
+    if (/[\\/]/.test(exe) || fs.existsSync(exe)) {
+      const exeDir = path.dirname(path.resolve(exe));
+      add(path.join(exeDir, 'electron-userdata', 'logs'));
+      add(path.join(exeDir, 'logs'));
+    }
+  }
+
+  if (process.env.DSH_ELECTRON_USERDATA) {
+    add(path.join(process.env.DSH_ELECTRON_USERDATA, 'logs'));
+  }
+  if (process.env.APPDATA) {
+    add(path.join(process.env.APPDATA, 'DeepSeek Harness', 'logs'));
+  }
+  if (process.env.LOCALAPPDATA) {
+    add(path.join(process.env.LOCALAPPDATA, 'DeepSeek Harness', 'logs'));
+  }
+
+  for (const extra of extraDirs || []) {
+    add(extra);
+  }
+  return Array.from(dirs);
+}
+
+export function readRecentHostCrashLog({
+  dshHome,
+  cmdArgs = [],
+  extraDirs = [],
+  errorText = '',
+  sinceMs = 0,
+} = {}) {
+  const candidateDirs = resolveCrashLogDirs({ dshHome, cmdArgs, extraDirs });
   const matches = [];
+  const seenFiles = new Set();
+
+  const tryAddFile = (fullPath, forceCheck = false) => {
+    if (!fullPath || seenFiles.has(fullPath) || !fs.existsSync(fullPath)) return;
+    seenFiles.add(fullPath);
+    try {
+      const stat = fs.statSync(fullPath);
+      if (forceCheck || stat.mtimeMs >= sinceMs - 2000) {
+        matches.push({ fullPath, mtimeMs: stat.mtimeMs });
+      }
+    } catch {
+      // ignore unreadable file
+    }
+  };
+
+  if (errorText) {
+    const pathMatches =
+      String(errorText).match(/(?:[A-Za-z]:\\[^\s'"<>]+|\/[^\s'"<>]+)crash-[^\s'"<>]*-host\.log/gi) || [];
+    for (const explicitPath of pathMatches) {
+      tryAddFile(explicitPath, true);
+    }
+  }
+
   for (const dir of candidateDirs) {
     if (!fs.existsSync(dir)) continue;
     try {
       for (const name of fs.readdirSync(dir)) {
         if (!/^crash-.*-host\.log$/i.test(name)) continue;
-        const fullPath = path.join(dir, name);
-        const stat = fs.statSync(fullPath);
-        if (stat.mtimeMs >= sinceMs - 2000) {
-          matches.push({ fullPath, mtimeMs: stat.mtimeMs });
-        }
+        tryAddFile(path.join(dir, name), false);
       }
     } catch {
       // ignore unreadable log dir
     }
   }
+
   matches.sort((a, b) => b.mtimeMs - a.mtimeMs);
   if (matches.length === 0) return null;
   try {
@@ -429,10 +494,17 @@ function buildProbeRunner({
   return async ({ yaml }) => {
     const isolated = createIsolatedDshHome({ sourceDshHome, profile, yaml });
     try {
+      const probeStartedAt = Date.now();
+      const isolatedElectronUserData = path.join(isolated.tempHome, 'electron-userdata');
       const env = {
         DSH_HOME: isolated.tempHome,
+        DSH_ELECTRON_USERDATA: isolatedElectronUserData,
         DSH_BISECT_PROBE: '1',
       };
+      const crashLogDirs = resolveCrashLogDirs({
+        dshHome: isolated.tempHome,
+        cmdArgs,
+      });
       const result = checkCmd
         ? await runAutoProbeProcess({
             command: checkCmd,
@@ -441,6 +513,8 @@ function buildProbeRunner({
             shell: true,
             timeoutMs,
             healthUrl,
+            crashLogDirs,
+            sinceMs: probeStartedAt,
           })
         : await runAutoProbeProcess({
             command: cmdArgs[0],
@@ -449,6 +523,8 @@ function buildProbeRunner({
             shell: false,
             timeoutMs,
             healthUrl,
+            crashLogDirs,
+            sinceMs: probeStartedAt,
           });
       return {
         ok: result.ok,
@@ -737,8 +813,11 @@ export async function runGuardMode({
     // 1. Launch DSH normally with live tee capture. Check exit code, logs, and recent host crash file.
     const launchStartedAt = Date.now();
     const initial = await runLaunch();
+    const initialRawText = [initial.stderr, initial.stdout].filter(Boolean).join('\n');
     const crashFile = readRecentHostCrashLog({
       dshHome: target.dshHome,
+      cmdArgs,
+      errorText: initialRawText,
       sinceMs: launchStartedAt,
     });
     const combinedInitialStderr = [initial.stderr, crashFile?.contents].filter(Boolean).join('\n');
@@ -999,9 +1078,61 @@ export async function runGuardMode({
   }
 }
 
+export function runDoctor({ dshHome, profile, cmdArgs = [], lang = 'zh' } = {}) {
+  const target = detectDshProfile({ dshHome, profile });
+  const source = loadSourcePatch({
+    profileDir: target.profileDir,
+    patchPath: target.patchPath,
+    fromBak: false,
+  });
+  const latestBackup = findLatestBackup(target.profileDir);
+  const bundlePlugins = discoverBundlePlugins({
+    dshHome: target.dshHome,
+    profileDir: target.profileDir,
+  });
+  const recentCrashLog = readRecentHostCrashLog({
+    dshHome: target.dshHome,
+    cmdArgs,
+    sinceMs: 0,
+  });
+  const preflight = runPreflight(source.yaml || '', recentCrashLog?.contents || '', {
+    extraPlugins: bundlePlugins,
+  });
+  const launcher = getGuardLauncherStatus({
+    dshHome: target.dshHome,
+    profile: target.profile,
+    cliPath: CLI_ENTRY_PATH,
+    lang,
+  });
+
+  const mergedEntries = mergeProfilePlugins(preflight.parsed.entries, bundlePlugins);
+  const activePlugins = mergedEntries.filter((p) => !p.disabled && !p.protected && !isSelfBisectPlugin(p));
+  const hints = recentCrashLog ? extractErrorHints(recentCrashLog.contents) : [];
+
+  return {
+    dshHome: target.dshHome,
+    profile: target.profile,
+    patchPath: target.patchPath,
+    patchExists: fs.existsSync(target.patchPath),
+    isSanitizedEmpty: preflight.parsed.isSanitizedEmpty,
+    sourceLabel: source.sourceLabel,
+    usedBackup: source.usedBackup,
+    latestBackup: latestBackup?.fullPath || null,
+    activePluginCount: activePlugins.length,
+    bundlePluginCount: bundlePlugins.length,
+    protectedCount: mergedEntries.filter((p) => p.protected).length,
+    directSuspectIds: preflight.directSuspectIds,
+    issues: preflight.issues,
+    recentCrashLogPath: recentCrashLog?.filePath || null,
+    crashHints: hints,
+    launcher,
+  };
+}
+
 export function parseArgs(argv) {
   const options = {
     guard: false,
+    doctor: false,
     restore: false,
     installLauncher: false,
     removeLauncher: false,
@@ -1034,6 +1165,7 @@ export function parseArgs(argv) {
       continue;
     }
     if (arg === '--guard') options.guard = true;
+    else if (arg === '--doctor') options.doctor = true;
     else if (arg === '--restore') options.restore = true;
     else if (arg === '--install-launcher') options.installLauncher = true;
     else if (arg === '--remove-launcher') options.removeLauncher = true;
@@ -1065,6 +1197,7 @@ function printHelp() {
 
 Usage:
   dsh-plugin-bisect --guard [--ui | --no-ui] [--health-url <url>] [--timeout-ms <ms>] -- <dsh launch command...>
+  dsh-plugin-bisect --doctor [--dsh-home <dir>] [--profile <name>] [--json]
   dsh-plugin-bisect --preview-ui [--lang zh|en]
   dsh-plugin-bisect --install-launcher [--launch-cmd "<cmd>"] [--out-dir <dir>]
   dsh-plugin-bisect --remove-launcher [--out-dir <dir>]
@@ -1073,6 +1206,7 @@ Usage:
 
 Options:
   --guard             Wrap DSH launch; silent on exit 0, runs autonomous bisect on crash
+  --doctor            Inspect DSH profile, bundles, backups, crash-*-host.log & launcher (read-only)
   --ui                Open local loopback crash-recovery popup dialog on failure
   --no-ui             Use terminal recovery menu even when invoked with --ui
   --preview-ui        Launch an interactive preview of the recovery popup dialog (safe mock data)
@@ -1154,6 +1288,43 @@ export async function main(argv = process.argv.slice(2)) {
       );
     }
     return res.removed ? 0 : 1;
+  }
+
+  if (opts.doctor) {
+    const info = runDoctor({
+      dshHome: target.dshHome,
+      profile: target.profile,
+      cmdArgs: opts.cmdArgs,
+      lang: opts.lang,
+    });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(info, null, 2)}\n`);
+    } else if (opts.lang === 'en') {
+      const lines = [
+        `[dsh-plugin-bisect] Doctor summary (${info.profile})`,
+        `  DSH home: ${info.dshHome}`,
+        `  Patch file: ${info.patchPath} (${info.patchExists ? (info.isSanitizedEmpty ? 'sanitized []' : 'present') : 'missing'})`,
+        `  Latest backup: ${info.latestBackup || 'none'}`,
+        `  Plugins: ${info.activePluginCount} testable (${info.bundlePluginCount} bundle, ${info.protectedCount} protected)`,
+        `  Recent crash log: ${info.recentCrashLogPath || 'none'}`,
+        `  Direct suspects: ${info.directSuspectIds.length ? info.directSuspectIds.join(', ') : 'none'}`,
+        `  Guard launcher: ${info.launcher.exists ? info.launcher.filePath : 'not installed'}`,
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+    } else {
+      const lines = [
+        `[dsh-plugin-bisect] 环境体检摘要（${info.profile}）`,
+        `  DSH 目录：${info.dshHome}`,
+        `  配置文件：${info.patchPath}（${info.patchExists ? (info.isSanitizedEmpty ? '已被重置为 []' : '正常存在') : '未找到'}）`,
+        `  最近备份：${info.latestBackup || '无'}`,
+        `  插件数量：${info.activePluginCount} 个可排查插件（含 ${info.bundlePluginCount} 个 bundle 插件，${info.protectedCount} 个核心保护项）`,
+        `  最近崩溃日志：${info.recentCrashLogPath || '无'}`,
+        `  日志直接点名：${info.directSuspectIds.length ? info.directSuspectIds.join(', ') : '无'}`,
+        `  独立启动入口：${info.launcher.exists ? info.launcher.filePath : '尚未生成'}`,
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+    }
+    return 0;
   }
 
   if (opts.restore) {

@@ -27,6 +27,9 @@ npx dsh-plugin-bisect --guard --ui --health-url "http://127.0.0.1:3000/" --timeo
 # 3b. 单独预览本地崩溃恢复弹窗 UI（模拟数据，不改任何真实文件）
 npx dsh-plugin-bisect --preview-ui
 
+# 3c. 只读检查当前配置、备份、bundle 插件与最近崩溃日志（不启动 DSH）
+npx dsh-plugin-bisect --doctor
+
 # 4. 从官方重置留下的 cordis.patch.yml.bak-* 救回健康插件
 npx dsh-plugin-bisect --check "<自检命令>" --from-bak
 
@@ -38,7 +41,7 @@ npx dsh-plugin-bisect --restore
 
 - **进程崩溃 / 非零退出码**或异常信号中断。
 - **启动卡死 / 超时**（`--timeout-ms`，默认 `15000`）。
-- **即使退出码为 `0` 也能捕获致命日志特征**：如 `ERR_MODULE_NOT_FOUND`、`TypeError:`、`SyntaxError:`、`ReferenceError:`、`UnhandledPromiseRejection`、`Failed to load plugin`、`ChunkLoadError`、`Hydration failed`、`ErrorBoundary`。
+- **即使退出码为 `0` 也能捕获致命日志特征**：如 `dsh desktop host exited with 1: ...`、`ERR_MODULE_NOT_FOUND`、`TypeError:`、`SyntaxError:`、`ReferenceError:`、`UnhandledPromiseRejection`、`Failed to load plugin`、`ChunkLoadError`、`Hydration failed`、`ErrorBoundary`，并实时监听 `electron-userdata/logs/crash-*-host.log`，在桌面宿主弹窗卡住前秒级中止探针进入下一步二分。
 - **可选 HTTP 健康探针**（`--health-url`，内置 `fetch` 零依赖）：自动验证本地页面返回 `2xx`、内容非空且不含崩溃标记。
 
 人工两键查验（`正常` / `还是坏`）**仅作为备用兜底**，只在自动检测无法复现纯视觉故障时才使用。

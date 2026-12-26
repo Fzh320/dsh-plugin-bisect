@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 
 function quoteCmdToken(token) {
   const s = String(token ?? '');
@@ -170,9 +172,37 @@ function stopChildProcess(child) {
   }
 }
 
+function readLatestHostCrashFromDirs(dirs, sinceMs = 0) {
+  if (!Array.isArray(dirs) || dirs.length === 0) return null;
+  const matches = [];
+  for (const dir of dirs) {
+    if (!dir || !fs.existsSync(dir)) continue;
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (!/^crash-.*-host\.log$/i.test(name)) continue;
+        const fullPath = path.join(dir, name);
+        const stat = fs.statSync(fullPath);
+        if (stat.mtimeMs >= sinceMs - 1000 && stat.size > 0) {
+          matches.push({ fullPath, mtimeMs: stat.mtimeMs });
+        }
+      }
+    } catch {
+      // ignore unreadable log dir
+    }
+  }
+  matches.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  if (matches.length === 0) return null;
+  try {
+    const contents = fs.readFileSync(matches[0].fullPath, 'utf8').slice(-16384);
+    return contents.trim() ? { filePath: matches[0].fullPath, contents } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Executes a probe command autonomously with timeout, fatal log detection,
- * and optional HTTP health probing for long-running server processes.
+ * crash-*-host.log fast abort, and optional HTTP health probing for long-running server processes.
  */
 export function runAutoProbeProcess({
   command,
@@ -182,6 +212,9 @@ export function runAutoProbeProcess({
   timeoutMs = 15000,
   healthUrl = '',
   healthIntervalMs = 250,
+  crashLogDirs = [],
+  crashPollIntervalMs = 200,
+  sinceMs = Date.now(),
   fatalPatterns = DEFAULT_FATAL_PATTERNS,
 } = {}) {
   return new Promise((resolve) => {
@@ -197,18 +230,24 @@ export function runAutoProbeProcess({
     let stderr = '';
     let settled = false;
     let pollTimer = null;
+    let crashTimer = null;
     let timeoutTimer = null;
 
     const finish = (payload) => {
       if (settled) return;
       settled = true;
       if (pollTimer) clearInterval(pollTimer);
+      if (crashTimer) clearInterval(crashTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
-      const output = [stderr, stdout].filter(Boolean).join('\n').trim();
+
+      const finalStderr = [payload.stderr ?? stderr, payload.crashContents]
+        .filter(Boolean)
+        .join('\n');
+      const output = [finalStderr, stdout].filter(Boolean).join('\n').trim();
       const verdict = inspectProbeResult({
         ...payload,
         stdout,
-        stderr,
+        stderr: finalStderr,
         fatalPatterns,
       });
       resolve({
@@ -239,22 +278,52 @@ export function runAutoProbeProcess({
     });
 
     child.on('close', (code, signal) => {
+      const crashFile = readLatestHostCrashFromDirs(crashLogDirs, sinceMs);
       if (healthUrl && !settled) {
         probeHealthUrl(healthUrl, { timeoutMs: 1200 }).then((health) => {
           finish({
             code: code ?? 1,
             signal,
             timedOut: false,
+            crashContents: crashFile?.contents || '',
             healthChecked: true,
-            healthOk: health.ok && (code ?? 1) === 0,
+            healthOk: health.ok && (code ?? 1) === 0 && !crashFile,
             healthStatus: health.status,
             healthError: (code ?? 1) !== 0 ? `Exited with code ${code}` : health.error,
           });
         });
         return;
       }
-      finish({ code: code ?? 1, signal, timedOut: false });
+      finish({
+        code: code ?? 1,
+        signal,
+        timedOut: false,
+        crashContents: crashFile?.contents || '',
+      });
     });
+
+    if (Array.isArray(crashLogDirs) && crashLogDirs.length > 0) {
+      crashTimer = setInterval(() => {
+        if (settled) return;
+        const crashFile = readLatestHostCrashFromDirs(crashLogDirs, sinceMs);
+        if (!crashFile) return;
+        const verdict = inspectProbeResult({
+          code: 0,
+          stderr: [stderr, crashFile.contents].filter(Boolean).join('\n'),
+          stdout,
+          fatalPatterns,
+        });
+        if (!verdict.ok) {
+          stopChildProcess(child);
+          finish({
+            code: 1,
+            signal: null,
+            timedOut: false,
+            crashContents: crashFile.contents,
+          });
+        }
+      }, crashPollIntervalMs);
+    }
 
     if (healthUrl) {
       let polling = false;
@@ -282,11 +351,13 @@ export function runAutoProbeProcess({
 
     timeoutTimer = setTimeout(() => {
       if (settled) return;
+      const crashFile = readLatestHostCrashFromDirs(crashLogDirs, sinceMs);
       stopChildProcess(child);
       finish({
         code: 1,
         signal: null,
         timedOut: true,
+        crashContents: crashFile?.contents || '',
         healthChecked: Boolean(healthUrl),
         healthOk: false,
         healthError: healthUrl ? `Health check at ${healthUrl} did not pass within ${timeoutMs}ms` : '',

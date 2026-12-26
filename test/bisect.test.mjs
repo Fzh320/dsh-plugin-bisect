@@ -37,8 +37,10 @@ import {
   discoverBundlePlugins,
   findLatestBackup,
   readRecentHostCrashLog,
+  resolveCrashLogDirs,
   restoreLatestBackup,
   runAutoBisect,
+  runDoctor,
   runGuardMode,
 } from '../src/guard-cli.mjs';
 
@@ -675,7 +677,7 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
   // 1. cordis.patch.yml points to dsh-plugin-bisect/plugin matching package.json exports
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.3.5');
+  assert.equal(pkgJson.version, '0.3.6');
   assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
 
@@ -922,5 +924,96 @@ process.exit(0);
     assert.match(recent.contents, /demo-crash-plugin/);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('v0.3.6 fixes: exe-adjacent electron-userdata log discovery, hung dialog fast-abort, and --doctor CLI', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v036-e2e-'));
+  const appDir = path.join(tmpRoot, 'dsh-clean');
+  const dshHome = path.join(tmpRoot, 'dot-dsh');
+  const profileDir = path.join(dshHome, 'profiles', 'web');
+  const exeLogsDir = path.join(appDir, 'electron-userdata', 'logs');
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.mkdirSync(exeLogsDir, { recursive: true });
+
+  const yaml = `- insert:\n    - id: core-web\n      name: '@deepseek-ai/dsh-web-app'\n    - id: healthy-a\n      name: 'dsh-healthy-a'\n    - id: demo-crash-plugin\n      name: 'demo-crash-plugin'\n`;
+  fs.writeFileSync(path.join(profileDir, 'cordis.patch.yml'), yaml, 'utf8');
+
+  const fakeExe = path.join(appDir, 'fake-electron-dsh.mjs');
+  fs.writeFileSync(
+    fakeExe,
+    `import fs from 'node:fs';
+import path from 'node:path';
+const userDataDir = process.env.DSH_ELECTRON_USERDATA || path.join(process.env.DSH_HOME, 'electron-userdata');
+const logsDir = path.join(userDataDir, 'logs');
+fs.mkdirSync(logsDir, { recursive: true });
+fs.writeFileSync(
+  path.join(logsDir, 'crash-2026-12-25T20-10-00-host.log'),
+  'dsh desktop host exited with 1: demo-crash-plugin: simulated Electron dialog hang\\n',
+  'utf8',
+);
+// Hang as if blocked waiting for native dialog button click
+setTimeout(() => {}, 10000);
+`,
+    'utf8',
+  );
+
+  try {
+    // 1. resolveCrashLogDirs includes exe-adjacent electron-userdata/logs even when DSH_HOME is elsewhere
+    const dirs = resolveCrashLogDirs({ dshHome, cmdArgs: [fakeExe] });
+    assert.ok(dirs.includes(path.resolve(exeLogsDir)));
+
+    const appCrashLog = path.join(exeLogsDir, 'crash-2026-12-25T20-09-28-host.log');
+    fs.writeFileSync(
+      appCrashLog,
+      'dsh desktop host exited with 1: demo-crash-plugin: exe-dir log hit\n',
+      'utf8',
+    );
+    const foundFromExe = readRecentHostCrashLog({
+      dshHome,
+      cmdArgs: [fakeExe],
+      sinceMs: Date.now() - 5000,
+    });
+    assert.equal(foundFromExe?.filePath, appCrashLog);
+
+    // 2. runAutoProbeProcess fast-aborts a hanging Electron modal as soon as crash-*-host.log appears (< 2s instead of 6s timeout)
+    const probeHome = path.join(tmpRoot, 'probe-home');
+    const probeLogsDir = path.join(probeHome, 'electron-userdata', 'logs');
+    const started = Date.now();
+    const probeRes = await runAutoProbeProcess({
+      command: process.execPath,
+      args: [fakeExe],
+      env: { DSH_HOME: probeHome, DSH_ELECTRON_USERDATA: path.join(probeHome, 'electron-userdata') },
+      crashLogDirs: [probeLogsDir],
+      crashPollIntervalMs: 80,
+      timeoutMs: 6000,
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(probeRes.ok, false);
+    assert.equal(probeRes.timedOut, false);
+    assert.ok(elapsed < 3000, `Expected fast abort < 3000ms, got ${elapsed}ms`);
+    assert.ok(probeRes.reasons.some((r) => r.kind === 'desktop_host_exit'));
+
+    // 3. runDoctor & real CLI --doctor --json work cleanly without modifying files
+    const doc = runDoctor({ dshHome, profile: 'web', cmdArgs: [fakeExe], lang: 'zh' });
+    assert.equal(doc.activePluginCount, 2);
+    assert.equal(doc.protectedCount, 1);
+    assert.deepEqual(doc.directSuspectIds, ['demo-crash-plugin']);
+
+    const binPath = path.resolve(process.cwd(), 'bin', 'dsh-plugin-bisect.mjs');
+    const { stdout } = await execFileAsync(process.execPath, [
+      binPath,
+      '--doctor',
+      '--dsh-home',
+      dshHome,
+      '--profile',
+      'web',
+      '--json',
+    ]);
+    const parsedDoc = JSON.parse(stdout);
+    assert.equal(parsedDoc.profile, 'web');
+    assert.equal(parsedDoc.activePluginCount, 2);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

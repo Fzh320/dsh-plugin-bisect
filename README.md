@@ -27,6 +27,9 @@ npx dsh-plugin-bisect --guard --ui --health-url "http://127.0.0.1:3000/" --timeo
 # 3b. Preview the local crash-recovery popup dialog directly (safe mock data, no files touched)
 npx dsh-plugin-bisect --preview-ui
 
+# 3c. Run a read-only diagnostic check on profile, backups & recent crash logs
+npx dsh-plugin-bisect --doctor
+
 # 4. Rescue from DSH's sanitized cordis.patch.yml.bak-* backup
 npx dsh-plugin-bisect --check "<probe-command>" --from-bak
 
@@ -39,7 +42,7 @@ npx dsh-plugin-bisect --restore
 No manual visual inspection is required for normal crash/boot/render failures:
 - **Process crash / non-zero exit code** or terminating crash signal.
 - **Startup hang / timeout** (`--timeout-ms`, default `15000`).
-- **Fatal log signatures even on exit code `0`** (`ERR_MODULE_NOT_FOUND`, `TypeError:`, `SyntaxError:`, `ReferenceError:`, `UnhandledPromiseRejection`, `Failed to load plugin`, `ChunkLoadError`, `Hydration failed`, `ErrorBoundary`).
+- **Fatal log signatures even on exit code `0`** (`dsh desktop host exited with 1: ...`, `ERR_MODULE_NOT_FOUND`, `TypeError:`, `SyntaxError:`, `ReferenceError:`, `UnhandledPromiseRejection`, `Failed to load plugin`, `ChunkLoadError`, `Hydration failed`, `ErrorBoundary`), including live `electron-userdata/logs/crash-*-host.log` polling to abort hanging Electron crash dialogs immediately during bisect.
 - **Optional HTTP health probe** (`--health-url`, zero-dep built-in `fetch`): verifies HTTP `2xx`, non-empty HTML/body, and absence of fatal crash markers.
 
 Manual two-button inspection is strictly a **backup fallback** when autonomous checks cannot reproduce a visual glitch.
