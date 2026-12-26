@@ -51,20 +51,59 @@ export function renderSetupDialogHtml({
   <title>${escapeHtml(title)}</title>
   <style>
     :root {
-      color-scheme: light;
+      color-scheme: light dark;
       --canvas: #f8fafc;
       --surface: #ffffff;
       --subtle: #f8fafc;
+      --hover: #f1f5f9;
       --border: #e2e8f0;
       --divider: #f1f5f9;
       --ink: #0f172a;
       --ink-secondary: #475569;
+      --ink-code: #334155;
       --ink-muted: #64748b;
       --emerald: #059669;
+      --emerald-bg: #ecfdf5;
+      --emerald-border: #a7f3d0;
+      --emerald-text: #065f46;
       --amber: #d97706;
       --crimson: #dc2626;
+      --crimson-bg: #fef2f2;
+      --crimson-border: #fecaca;
+      --crimson-text: #991b1b;
+      --btn-primary-bg: #0f172a;
+      --btn-primary-fg: #ffffff;
+      --btn-primary-hover: #1e293b;
+      --shadow: 0 18px 42px -12px rgba(15, 23, 42, 0.1);
       --mono: "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
       --sans: "Plus Jakarta Sans", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #0b1120;
+        --surface: #0f172a;
+        --subtle: #111c33;
+        --hover: #1e293b;
+        --border: #25334d;
+        --divider: #1e293b;
+        --ink: #f1f5f9;
+        --ink-secondary: #cbd5e1;
+        --ink-code: #e2e8f0;
+        --ink-muted: #94a3b8;
+        --emerald: #34d399;
+        --emerald-bg: rgba(16, 185, 129, 0.12);
+        --emerald-border: rgba(52, 211, 153, 0.35);
+        --emerald-text: #a7f3d0;
+        --amber: #fbbf24;
+        --crimson: #f87171;
+        --crimson-bg: rgba(220, 38, 38, 0.14);
+        --crimson-border: rgba(248, 113, 113, 0.35);
+        --crimson-text: #fecaca;
+        --btn-primary-bg: #f1f5f9;
+        --btn-primary-fg: #0f172a;
+        --btn-primary-hover: #e2e8f0;
+        --shadow: 0 22px 48px -12px rgba(2, 6, 23, 0.6);
+      }
     }
     * { box-sizing: border-box; }
     body {
@@ -85,7 +124,7 @@ export function renderSetupDialogHtml({
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 12px;
-      box-shadow: 0 18px 42px -12px rgba(15, 23, 42, 0.1);
+      box-shadow: var(--shadow);
       overflow: hidden;
     }
     .topbar {
@@ -127,7 +166,7 @@ export function renderSetupDialogHtml({
       align-items: center;
       justify-content: center;
     }
-    .win-close:hover { background: #f1f5f9; color: var(--ink); }
+    .win-close:hover { background: var(--hover); color: var(--ink); }
     .body { padding: 22px 24px; }
     h1 {
       margin: 0;
@@ -195,9 +234,9 @@ export function renderSetupDialogHtml({
       cursor: pointer;
     }
     .seg-btn.active {
-      background: #ffffff;
+      background: var(--surface);
       color: var(--ink);
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.18);
     }
     .field label {
       display: block;
@@ -218,7 +257,7 @@ export function renderSetupDialogHtml({
       outline: none;
     }
     .input:focus {
-      background: #ffffff;
+      background: var(--surface);
       border-color: var(--ink);
     }
     .candidates {
@@ -230,14 +269,14 @@ export function renderSetupDialogHtml({
     .cand-btn {
       appearance: none;
       border: 1px solid var(--border);
-      background: #ffffff;
+      background: var(--surface);
       color: var(--ink-secondary);
       border-radius: 6px;
       padding: 4px 9px;
       font-size: 11.5px;
       cursor: pointer;
     }
-    .cand-btn:hover { background: #f1f5f9; color: var(--ink); }
+    .cand-btn:hover { background: var(--hover); color: var(--ink); }
     .checkbox-row {
       display: flex;
       align-items: center;
@@ -250,16 +289,16 @@ export function renderSetupDialogHtml({
       margin-top: 14px;
       padding: 10px 12px;
       border-radius: 8px;
-      border: 1px solid #a7f3d0;
-      background: #ecfdf5;
-      color: #065f46;
+      border: 1px solid var(--emerald-border);
+      background: var(--emerald-bg);
+      color: var(--emerald-text);
       font-size: 12.5px;
       line-height: 1.5;
     }
     .feedback.err {
-      border-color: #fecaca;
-      background: #fef2f2;
-      color: #991b1b;
+      border-color: var(--crimson-border);
+      background: var(--crimson-bg);
+      color: var(--crimson-text);
     }
     .preview-box {
       margin-top: 14px;
@@ -282,7 +321,7 @@ export function renderSetupDialogHtml({
       font-family: var(--mono);
       font-size: 11.5px;
       line-height: 1.55;
-      color: #334155;
+      color: var(--ink-code);
       white-space: pre-wrap;
       word-break: break-all;
     }
@@ -314,12 +353,12 @@ export function renderSetupDialogHtml({
       transition: background-color 0.14s ease, border-color 0.14s ease;
     }
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .btn-primary { background: var(--ink); color: #ffffff; border: 1px solid var(--ink); }
-    .btn-primary:hover:not(:disabled) { background: #1e293b; border-color: #1e293b; }
-    .btn-secondary { background: #ffffff; color: #334155; border: 1px solid var(--border); }
-    .btn-secondary:hover:not(:disabled) { background: #f1f5f9; color: var(--ink); }
+    .btn-primary { background: var(--btn-primary-bg); color: var(--btn-primary-fg); border: 1px solid var(--btn-primary-bg); }
+    .btn-primary:hover:not(:disabled) { background: var(--btn-primary-hover); border-color: var(--btn-primary-hover); }
+    .btn-secondary { background: var(--surface); color: var(--ink-code); border: 1px solid var(--border); }
+    .btn-secondary:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
     .btn-ghost { background: transparent; color: var(--ink-muted); border: 1px solid transparent; padding: 8px 10px; }
-    .btn-ghost:hover:not(:disabled) { background: #e2e8f0; color: var(--ink); }
+    .btn-ghost:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
     @media (max-width: 560px) {
       .summary { grid-template-columns: 1fr; }
     }
@@ -441,7 +480,7 @@ export function renderSetupDialogHtml({
               '<circle cx="8" cy="8" r="7" fill="' + (launcher.exists ? '#059669' : '#0f172a') + '"/>' +
               '<path d="M5 8.2L7 10.2L11 6" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>' +
             '</svg>' +
-            '<span>dsh-plugin-bisect · v' + esc(state.version || '0.4.3') + '</span>' +
+            '<span>dsh-plugin-bisect · v' + esc(state.version || '0.4.4') + '</span>' +
           '</div>' +
           '<div class="topbar-right">' +
             '<span class="meta">127.0.0.1 · setup</span>' +
@@ -557,7 +596,7 @@ export async function startSetupUiServer({
   platform = process.platform,
   openBrowser = true,
   cliPath,
-  version = '0.4.3',
+  version = '0.4.4',
   getDoctorSummary,
   buildLauncherPreview = buildGuardLauncherSpec,
   onRestoreBackup,

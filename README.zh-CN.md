@@ -1,4 +1,4 @@
-# dsh-plugin-bisect (v0.4.3)
+# dsh-plugin-bisect (v0.4.4)
 
 > **在 DSH 左下角一键开启防崩守护：崩溃时自动二分坏插件，勾选确认后一键重启 DSH。**
 

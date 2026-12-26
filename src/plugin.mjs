@@ -19,6 +19,7 @@ import { isSelfBisectPlugin, mergeProfilePlugins, parseCordisPatch } from './pat
 import {
   getWatchdogStatus,
   readGuardConfig,
+  recordWatchdogError,
   setGuardEnabled,
   spawnWatchdogSidecar,
 } from './watchdog.mjs';
@@ -92,6 +93,7 @@ export function createPluginActions(config = {}) {
           });
         } catch (err) {
           spawnError = err?.message ? String(err.message) : 'spawn_failed';
+          recordWatchdogError(target.dshHome, spawnError);
         }
       }
       const status = getWatchdogStatus(target.dshHome) || saved;
@@ -204,8 +206,12 @@ export function apply(ctx, config = {}) {
   // Start session-bound parallel watchdog automatically if Guard switch is ON
   try {
     actions.ensureWatchdogIfEnabled();
-  } catch {
-    // non-fatal if host environment forbids spawn
+  } catch (err) {
+    // non-fatal if host environment forbids spawn, but record error for tooltip/--doctor
+    recordWatchdogError(
+      config.dshHome || detectDshProfile({ profile: config.profile }).dshHome,
+      err?.message ? String(err.message) : 'watchdog_autostart_failed',
+    );
   }
 
   // Mount HTTP endpoints used by client.js (`sidebar.footer.action` Guard switch)

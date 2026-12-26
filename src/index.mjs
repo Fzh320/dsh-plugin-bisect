@@ -50,11 +50,14 @@ export {
 } from './setup-ui.mjs';
 
 export {
+  appendWatchdogLog,
   getGuardConfigPath,
+  getWatchdogLogPath,
   getWatchdogStatus,
   isPidAlive,
   listHostCrashLogFiles,
   readGuardConfig,
+  recordWatchdogError,
   resolveCrashLogDirs,
   runWatchdogLoop,
   setGuardEnabled,

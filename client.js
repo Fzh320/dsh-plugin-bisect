@@ -10,7 +10,23 @@ window.__ModuleLoader__.load({
     const SLOT_NAME = 'sidebar.footer.action';
     const SLOT_KEY = 'dsh-plugin-bisect/guard-switch';
 
-    function ShieldGlyph({ active }) {
+    function ShieldGlyph({ state }) {
+      const color =
+        state === 'running'
+          ? '#059669'
+          : state === 'degraded'
+            ? '#d97706'
+            : state === 'unreachable'
+              ? '#dc2626'
+              : 'currentColor';
+      const fill =
+        state === 'running'
+          ? 'rgba(5, 150, 105, 0.14)'
+          : state === 'degraded'
+            ? 'rgba(217, 119, 6, 0.14)'
+            : state === 'unreachable'
+              ? 'rgba(220, 38, 38, 0.1)'
+              : 'none';
       return h(
         'svg',
         {
@@ -23,11 +39,11 @@ window.__ModuleLoader__.load({
         },
         h('path', {
           d: 'M8 1.5L13.5 3.8V7.6C13.5 11.1 11.1 13.8 8 14.8C4.9 13.8 2.5 11.1 2.5 7.6V3.8L8 1.5Z',
-          stroke: active ? '#059669' : 'currentColor',
+          stroke: color,
           strokeWidth: 1.4,
-          fill: active ? 'rgba(5, 150, 105, 0.14)' : 'none',
+          fill,
         }),
-        active
+        state === 'running'
           ? h('path', {
               d: 'M5.7 8.1L7.3 9.7L10.5 6.4',
               stroke: '#059669',
@@ -35,7 +51,14 @@ window.__ModuleLoader__.load({
               strokeLinecap: 'round',
               strokeLinejoin: 'round',
             })
-          : null,
+          : state === 'degraded' || state === 'unreachable'
+            ? h('path', {
+                d: 'M8 5.2V8.6M8 10.9H8.01',
+                stroke: color,
+                strokeWidth: 1.5,
+                strokeLinecap: 'round',
+              })
+            : null,
       );
     }
 
@@ -43,6 +66,9 @@ window.__ModuleLoader__.load({
       const [status, setStatus] = useState({
         enabled: false,
         running: false,
+        watchPid: null,
+        lastError: '',
+        unreachable: false,
         loading: true,
         busy: false,
       });
@@ -50,27 +76,83 @@ window.__ModuleLoader__.load({
       const refresh = useCallback(async () => {
         try {
           const res = await fetch(STATUS_ROUTE, { cache: 'no-store' });
-          if (!res.ok) return;
+          if (!res.ok) {
+            setStatus((prev) => ({
+              ...prev,
+              unreachable: true,
+              lastError: 'HTTP ' + res.status,
+              loading: false,
+            }));
+            return;
+          }
           const data = await res.json();
           setStatus((prev) => ({
             ...prev,
             enabled: Boolean(data?.enabled),
             running: Boolean(data?.running),
+            watchPid: data?.watchPid || null,
+            lastError: typeof data?.lastError === 'string' ? data.lastError : '',
+            unreachable: false,
             loading: false,
           }));
-        } catch {
-          setStatus((prev) => ({ ...prev, loading: false }));
+        } catch (err) {
+          setStatus((prev) => ({
+            ...prev,
+            unreachable: true,
+            lastError: err?.message ? String(err.message) : 'network_error',
+            loading: false,
+          }));
         }
       }, []);
 
       useEffect(() => {
+        let timer = null;
+        const startPolling = () => {
+          if (timer !== null) return;
+          timer = setInterval(refresh, 4000);
+        };
+        const stopPolling = () => {
+          if (timer !== null) {
+            clearInterval(timer);
+            timer = null;
+          }
+        };
+        const isVisible = () =>
+          typeof document === 'undefined' || document.visibilityState !== 'hidden';
+
         refresh();
-        const timer = setInterval(refresh, 4000);
-        return () => clearInterval(timer);
+        if (isVisible()) {
+          startPolling();
+        }
+
+        const onVisibility = () => {
+          if (isVisible()) {
+            refresh();
+            startPolling();
+          } else {
+            stopPolling();
+          }
+        };
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisibility);
+        }
+
+        return () => {
+          stopPolling();
+          if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('visibilitychange', onVisibility);
+          }
+        };
       }, [refresh]);
 
       const onToggle = useCallback(async () => {
         if (status.busy) return;
+        if (status.unreachable) {
+          setStatus((prev) => ({ ...prev, busy: true }));
+          await refresh();
+          setStatus((prev) => ({ ...prev, busy: false }));
+          return;
+        }
         const isDegradedNow = Boolean(status.enabled && !status.running && !status.loading);
         const nextEnabled = isDegradedNow ? true : !status.enabled;
         setStatus((prev) => ({ ...prev, busy: true }));
@@ -85,29 +167,86 @@ window.__ModuleLoader__.load({
             setStatus({
               enabled: Boolean(data?.enabled),
               running: Boolean(data?.running),
+              watchPid: data?.watchPid || null,
+              lastError:
+                typeof data?.spawnError === 'string' && data.spawnError
+                  ? data.spawnError
+                  : typeof data?.lastError === 'string'
+                    ? data.lastError
+                    : '',
+              unreachable: false,
               loading: false,
               busy: false,
             });
             return;
           }
-        } catch {
-          // fall through to clear busy
+          setStatus((prev) => ({
+            ...prev,
+            unreachable: true,
+            lastError: 'HTTP ' + res.status,
+            busy: false,
+          }));
+          return;
+        } catch (err) {
+          setStatus((prev) => ({
+            ...prev,
+            unreachable: true,
+            lastError: err?.message ? String(err.message) : 'network_error',
+            busy: false,
+          }));
         }
-        setStatus((prev) => ({ ...prev, busy: false }));
-      }, [status.busy, status.enabled]);
+      }, [refresh, status.busy, status.enabled, status.loading, status.running, status.unreachable]);
 
       const active = Boolean(status.enabled);
-      const isRunning = active && Boolean(status.running);
-      const isDegraded = active && !isRunning && !status.loading;
-      const label = !active ? '守护: 关' : isDegraded ? '守护: 异常' : '守护: 开';
-      const title = !active
-        ? '防崩守护已关闭（点击开启并行看门狗）'
-        : isDegraded
-          ? '守护偏好已开启，但看门狗当前未运行（点击重新拉起或关闭）'
-          : '防崩守护看门狗正在运行（点击关闭）';
-      const accent = isDegraded ? '#d97706' : '#059669';
-      const bg = isDegraded ? 'rgba(217, 119, 6, 0.1)' : 'rgba(5, 150, 105, 0.1)';
-      const border = isDegraded ? 'rgba(217, 119, 6, 0.4)' : 'rgba(5, 150, 105, 0.35)';
+      const isRunning = !status.unreachable && active && Boolean(status.running);
+      const isDegraded = !status.unreachable && active && !isRunning && !status.loading;
+      const visualState = status.unreachable
+        ? 'unreachable'
+        : isRunning
+          ? 'running'
+          : isDegraded
+            ? 'degraded'
+            : 'off';
+
+      const label = status.busy
+        ? '处理中…'
+        : status.unreachable
+          ? '守护: 失联'
+          : !active
+            ? '守护: 关'
+            : isDegraded
+              ? '守护: 异常'
+              : '守护: 开';
+
+      const errorSuffix = status.lastError ? '（' + status.lastError + '）' : '';
+      const title = status.unreachable
+        ? '无法连接守护状态接口' + errorSuffix + '，点击重试'
+        : !active
+          ? '防崩守护已关闭（点击开启并行看门狗）'
+          : isDegraded
+            ? '守护已开启，但看门狗当前未运行' + errorSuffix + '（点击重试拉起）'
+            : '防崩守护看门狗正在运行' +
+              (status.watchPid ? '（PID ' + status.watchPid + '）' : '') +
+              '，点击关闭';
+
+      const accent =
+        visualState === 'unreachable'
+          ? '#dc2626'
+          : visualState === 'degraded'
+            ? '#d97706'
+            : '#059669';
+      const bg =
+        visualState === 'unreachable'
+          ? 'rgba(220, 38, 38, 0.08)'
+          : visualState === 'degraded'
+            ? 'rgba(217, 119, 6, 0.1)'
+            : 'rgba(5, 150, 105, 0.1)';
+      const border =
+        visualState === 'unreachable'
+          ? 'rgba(220, 38, 38, 0.35)'
+          : visualState === 'degraded'
+            ? 'rgba(217, 119, 6, 0.4)'
+            : 'rgba(5, 150, 105, 0.35)';
 
       return h(
         'button',
@@ -116,7 +255,7 @@ window.__ModuleLoader__.load({
           onClick: onToggle,
           disabled: status.busy,
           title,
-          'aria-pressed': active,
+          'aria-pressed': active && !status.unreachable,
           style: {
             display: 'inline-flex',
             alignItems: 'center',
@@ -124,18 +263,23 @@ window.__ModuleLoader__.load({
             height: '28px',
             padding: '0 9px',
             borderRadius: '7px',
-            border: active ? '1px solid ' + border : '1px solid rgba(148, 163, 184, 0.28)',
-            background: active ? bg : 'transparent',
-            color: active ? accent : 'inherit',
+            border:
+              visualState === 'off'
+                ? '1px solid rgba(148, 163, 184, 0.28)'
+                : '1px solid ' + border,
+            background: visualState === 'off' ? 'transparent' : bg,
+            color: visualState === 'off' ? 'inherit' : accent,
             fontSize: '12px',
             fontWeight: 500,
             lineHeight: 1,
             cursor: status.busy ? 'wait' : 'pointer',
+            opacity: status.busy ? 0.72 : 1,
             whiteSpace: 'nowrap',
             flexShrink: 0,
+            transition: 'background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease',
           },
         },
-        h(ShieldGlyph, { active: isRunning }),
+        h(ShieldGlyph, { state: visualState }),
         h('span', null, label),
       );
     }

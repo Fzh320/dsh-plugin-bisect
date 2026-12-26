@@ -61,20 +61,67 @@ export function renderRecoveryDialogHtml({
   <title>${escapeHtml(title)}</title>
   <style>
     :root {
-      color-scheme: light;
+      color-scheme: light dark;
       --canvas: #f8fafc;
       --surface: #ffffff;
       --subtle: #f8fafc;
+      --hover: #f1f5f9;
       --border: #e2e8f0;
+      --border-strong: #cbd5e1;
       --divider: #f1f5f9;
       --ink: #0f172a;
       --ink-secondary: #475569;
+      --ink-code: #334155;
       --ink-muted: #64748b;
       --crimson: #dc2626;
+      --crimson-bg: #fef2f2;
+      --crimson-border: #fecaca;
+      --crimson-text: #991b1b;
       --emerald: #059669;
+      --emerald-bg: #ecfdf5;
+      --emerald-border: #a7f3d0;
+      --emerald-text: #065f46;
       --amber: #d97706;
+      --amber-bg: #fffbeb;
+      --amber-border: #fde68a;
+      --amber-text: #92400e;
+      --btn-primary-bg: #0f172a;
+      --btn-primary-fg: #ffffff;
+      --btn-primary-hover: #1e293b;
+      --shadow: 0 18px 42px -12px rgba(15, 23, 42, 0.12);
       --mono: "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
       --sans: "Plus Jakarta Sans", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #0b1120;
+        --surface: #0f172a;
+        --subtle: #111c33;
+        --hover: #1e293b;
+        --border: #25334d;
+        --border-strong: #334155;
+        --divider: #1e293b;
+        --ink: #f1f5f9;
+        --ink-secondary: #cbd5e1;
+        --ink-code: #e2e8f0;
+        --ink-muted: #94a3b8;
+        --crimson: #f87171;
+        --crimson-bg: rgba(220, 38, 38, 0.14);
+        --crimson-border: rgba(248, 113, 113, 0.35);
+        --crimson-text: #fecaca;
+        --emerald: #34d399;
+        --emerald-bg: rgba(16, 185, 129, 0.12);
+        --emerald-border: rgba(52, 211, 153, 0.35);
+        --emerald-text: #a7f3d0;
+        --amber: #fbbf24;
+        --amber-bg: rgba(217, 119, 6, 0.14);
+        --amber-border: rgba(251, 191, 36, 0.35);
+        --amber-text: #fde68a;
+        --btn-primary-bg: #f1f5f9;
+        --btn-primary-fg: #0f172a;
+        --btn-primary-hover: #e2e8f0;
+        --shadow: 0 22px 48px -12px rgba(2, 6, 23, 0.6);
+      }
     }
     * { box-sizing: border-box; }
     body {
@@ -95,7 +142,7 @@ export function renderRecoveryDialogHtml({
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 12px;
-      box-shadow: 0 18px 42px -12px rgba(15, 23, 42, 0.12);
+      box-shadow: var(--shadow);
       overflow: hidden;
     }
     .titlebar {
@@ -151,7 +198,7 @@ export function renderRecoveryDialogHtml({
       transition: background-color 0.12s ease, color 0.12s ease;
     }
     .win-close:hover {
-      background: #f1f5f9;
+      background: var(--hover);
       color: var(--ink);
     }
     .body {
@@ -194,7 +241,7 @@ export function renderRecoveryDialogHtml({
       font-family: var(--mono);
       font-size: 12px;
       line-height: 1.6;
-      color: #334155;
+      color: var(--ink-code);
       white-space: pre-wrap;
       word-break: break-word;
       max-height: 148px;
@@ -203,12 +250,12 @@ export function renderRecoveryDialogHtml({
     .notice {
       margin-top: 12px;
       padding: 10px 12px;
-      border: 1px solid #fde68a;
+      border: 1px solid var(--amber-border);
       border-radius: 8px;
-      background: #fffbeb;
+      background: var(--amber-bg);
       font-size: 12.5px;
       line-height: 1.5;
-      color: #92400e;
+      color: var(--amber-text);
     }
     .metrics {
       margin-top: 14px;
@@ -240,7 +287,7 @@ export function renderRecoveryDialogHtml({
       font-family: var(--mono);
       font-size: 12px;
       border-top: 1px solid var(--divider);
-      color: #334155;
+      color: var(--ink-code);
     }
     .step-row:first-child { border-top: none; }
     .ok-text { color: var(--emerald); font-weight: 600; }
@@ -254,27 +301,75 @@ export function renderRecoveryDialogHtml({
       font-family: var(--mono);
       font-size: 12px;
       line-height: 1.55;
-      color: #334155;
+      color: var(--ink-code);
       white-space: pre-wrap;
       word-break: break-word;
       max-height: 156px;
       overflow: auto;
     }
     .diff-line-add {
-      background: #fef2f2;
+      background: var(--crimson-bg);
       color: var(--crimson);
       font-weight: 600;
       display: block;
       margin: 0 -14px;
       padding: 0 14px;
     }
-    .plugin-list {
+    .filter-bar {
       margin-top: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .filter-input {
+      flex: 1;
+      min-width: 150px;
+      height: 30px;
+      padding: 0 10px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--subtle);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 12px;
+      outline: none;
+    }
+    .filter-input:focus {
+      border-color: var(--border-strong);
+      background: var(--surface);
+    }
+    .filter-link {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink-secondary);
+      height: 30px;
+      padding: 0 9px;
+      border-radius: 7px;
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .filter-link:hover { background: var(--hover); color: var(--ink); }
+    .filter-link.active {
+      border-color: var(--crimson-border);
+      background: var(--crimson-bg);
+      color: var(--crimson);
+    }
+    .plugin-list {
+      margin-top: 8px;
       border: 1px solid var(--border);
       border-radius: 8px;
-      background: #ffffff;
+      background: var(--surface);
       max-height: 210px;
       overflow-y: auto;
+    }
+    .plugin-empty {
+      padding: 16px 12px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--ink-muted);
     }
     .plugin-row {
       display: flex;
@@ -286,7 +381,7 @@ export function renderRecoveryDialogHtml({
       font-size: 12.5px;
     }
     .plugin-row:first-child { border-top: none; }
-    .plugin-row.is-culprit { background: #fef2f2; }
+    .plugin-row.is-culprit { background: var(--crimson-bg); }
     .plugin-label {
       display: flex;
       align-items: center;
@@ -326,19 +421,19 @@ export function renderRecoveryDialogHtml({
     .apply-banner {
       margin-top: 10px;
       padding: 8px 12px;
-      border: 1px solid #a7f3d0;
+      border: 1px solid var(--emerald-border);
       border-radius: 8px;
-      background: #ecfdf5;
-      color: #065f46;
+      background: var(--emerald-bg);
+      color: var(--emerald-text);
       font-size: 12.5px;
     }
     .apply-error-banner {
       margin-top: 10px;
       padding: 8px 12px;
-      border: 1px solid #fecaca;
+      border: 1px solid var(--crimson-border);
       border-radius: 8px;
-      background: #fef2f2;
-      color: #991b1b;
+      background: var(--crimson-bg);
+      color: var(--crimson-text);
       font-size: 12.5px;
     }
     .footer-bar {
@@ -371,23 +466,23 @@ export function renderRecoveryDialogHtml({
     }
     .btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .btn-primary {
-      background: var(--ink);
-      color: #ffffff;
-      border: 1px solid var(--ink);
+      background: var(--btn-primary-bg);
+      color: var(--btn-primary-fg);
+      border: 1px solid var(--btn-primary-bg);
     }
     .btn-primary:hover:not(:disabled) {
-      background: #1e293b;
-      border-color: #1e293b;
+      background: var(--btn-primary-hover);
+      border-color: var(--btn-primary-hover);
     }
     .btn-secondary {
-      background: #ffffff;
-      color: #334155;
+      background: var(--surface);
+      color: var(--ink-code);
       border: 1px solid var(--border);
     }
     .btn-secondary:hover:not(:disabled) {
-      background: #f1f5f9;
+      background: var(--hover);
       color: var(--ink);
-      border-color: #cbd5e1;
+      border-color: var(--border-strong);
     }
     .btn-ghost {
       background: transparent;
@@ -396,11 +491,11 @@ export function renderRecoveryDialogHtml({
       padding: 7px 10px;
     }
     .btn-ghost:hover:not(:disabled) {
-      background: #e2e8f0;
+      background: var(--hover);
       color: var(--ink);
     }
     .btn:focus-visible {
-      outline: 2px solid #0f172a;
+      outline: 2px solid var(--ink);
       outline-offset: 2px;
     }
   </style>
@@ -439,6 +534,10 @@ export function renderRecoveryDialogHtml({
       statusCore: '核心保护',
       btnApply: '应用勾选',
       appliedNotice: '已按勾选备份并保存配置，其余插件与偏好设置已保留。',
+      filterPlaceholder: '过滤插件 ID 或包名…',
+      filterDisabledOnly: '仅看已禁用',
+      filterResetDefault: '恢复推荐勾选',
+      filterEmpty: '没有匹配的插件',
       mCulprit: '定位插件',
       mPreserved: '保持运行',
       mSteps: '排查步数',
@@ -479,6 +578,10 @@ export function renderRecoveryDialogHtml({
       statusCore: 'Protected',
       btnApply: 'Apply selection',
       appliedNotice: 'Backed up and saved selection to cordis.patch.yml.',
+      filterPlaceholder: 'Filter plugin ID or package…',
+      filterDisabledOnly: 'Disabled only',
+      filterResetDefault: 'Reset recommended',
+      filterEmpty: 'No matching plugins',
       mCulprit: 'Culprit(s)',
       mPreserved: 'Running',
       mSteps: 'Steps',
@@ -495,6 +598,8 @@ export function renderRecoveryDialogHtml({
     let copied = false;
     let pollTimer = null;
     let draftPlugins = null;
+    let filterQuery = '';
+    let showDisabledOnly = false;
 
     function esc(s) {
       return String(s ?? '')
@@ -610,29 +715,56 @@ export function renderRecoveryDialogHtml({
       return disabled.map((p) => '    - id: ' + p.id + '\\n+     disabled: true').join('\\n');
     }
 
-    function renderPluginChecklist(plugins) {
-      if (!plugins || !plugins.length) return '';
+    function buildPluginRowsHtml(plugins) {
       const culpritList = Array.isArray(state.culprits) && state.culprits.length
         ? state.culprits
         : (state.culprit ? [state.culprit] : []);
       const culpritSet = new Set(culpritList);
-      const rows = plugins.map((p, idx) => {
+      const q = filterQuery.trim().toLowerCase();
+      const matched = [];
+      for (let idx = 0; idx < plugins.length; idx += 1) {
+        const p = plugins[idx];
         const isLocked = Boolean(p.protected);
         const isRunning = isLocked || !p.disabled;
+        if (showDisabledOnly && isRunning) continue;
+        if (q) {
+          const hay = (String(p.id || '') + ' ' + String(p.name || '')).toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
         const isCulprit = culpritSet.has(p.id);
         const statusLabel = isLocked ? t.statusCore : (isRunning ? t.statusRunning : t.statusDisabled);
-        return '<div class="plugin-row ' + (isCulprit && !isRunning ? 'is-culprit' : '') + '">' +
-          '<label class="plugin-label ' + (isLocked ? 'locked' : '') + '">' +
-            '<input type="checkbox" data-pidx="' + idx + '" ' + (isRunning ? 'checked' : '') + ' ' + (isLocked ? 'disabled' : '') + ' />' +
-            '<span class="plugin-name">' + esc(p.id || p.name) + '</span>' +
-          '</label>' +
-          '<span class="plugin-status ' + (isRunning ? 'status-running' : 'status-disabled') + '">' +
-            '<span class="status-dot"></span>' +
-            esc(statusLabel) +
-          '</span>' +
-        '</div>';
-      }).join('');
-      return '<div class="plugin-list">' + rows + '</div>';
+        matched.push(
+          '<div class="plugin-row ' + (isCulprit && !isRunning ? 'is-culprit' : '') + '">' +
+            '<label class="plugin-label ' + (isLocked ? 'locked' : '') + '">' +
+              '<input type="checkbox" data-pidx="' + idx + '" ' + (isRunning ? 'checked' : '') + ' ' + (isLocked ? 'disabled' : '') + ' />' +
+              '<span class="plugin-name">' + esc(p.id || p.name) + '</span>' +
+            '</label>' +
+            '<span class="plugin-status ' + (isRunning ? 'status-running' : 'status-disabled') + '">' +
+              '<span class="status-dot"></span>' +
+              esc(statusLabel) +
+            '</span>' +
+          '</div>'
+        );
+      }
+      if (!matched.length) {
+        return '<div class="plugin-empty">' + esc(t.filterEmpty) + '</div>';
+      }
+      return matched.join('');
+    }
+
+    function renderPluginChecklist(plugins) {
+      if (!plugins || !plugins.length) return '';
+      const hasCulprits = (Array.isArray(state.culprits) && state.culprits.length > 0) || Boolean(state.culprit);
+      return (
+        '<div class="filter-bar">' +
+          '<input type="search" class="filter-input" id="pluginFilterInput" value="' + esc(filterQuery) + '" placeholder="' + esc(t.filterPlaceholder) + '" aria-label="' + esc(t.filterPlaceholder) + '" />' +
+          '<button type="button" class="filter-link ' + (showDisabledOnly ? 'active' : '') + '" id="btnFilterDisabled">' + esc(t.filterDisabledOnly) + '</button>' +
+          (hasCulprits
+            ? '<button type="button" class="filter-link" id="btnResetRecommended">' + esc(t.filterResetDefault) + '</button>'
+            : '') +
+        '</div>' +
+        '<div class="plugin-list" id="pluginListRows">' + buildPluginRowsHtml(plugins) + '</div>'
+      );
     }
 
     function buildClipboardReport() {
@@ -785,18 +917,52 @@ export function renderRecoveryDialogHtml({
           : '');
 
       const bind = (id, fn) => { const b = document.getElementById(id); if (b) b.onclick = fn; };
-      el.querySelectorAll('[data-pidx]').forEach((chk) => {
-        chk.onchange = () => {
-          const idx = Number(chk.getAttribute('data-pidx'));
-          if (draftPlugins && draftPlugins[idx] && !draftPlugins[idx].protected) {
-            draftPlugins[idx].disabled = !chk.checked;
-            state.selectionSaved = false;
-            render();
+      const bindCheckboxes = () => {
+        el.querySelectorAll('[data-pidx]').forEach((chk) => {
+          chk.onchange = () => {
+            const idx = Number(chk.getAttribute('data-pidx'));
+            if (draftPlugins && draftPlugins[idx] && !draftPlugins[idx].protected) {
+              draftPlugins[idx].disabled = !chk.checked;
+              state.selectionSaved = false;
+              render();
+            }
+          };
+        });
+      };
+      bindCheckboxes();
+      const filterInput = document.getElementById('pluginFilterInput');
+      if (filterInput) {
+        filterInput.oninput = () => {
+          filterQuery = filterInput.value || '';
+          const rowsEl = document.getElementById('pluginListRows');
+          if (rowsEl) {
+            rowsEl.innerHTML = buildPluginRowsHtml(draftPlugins || state.plugins || []);
+            bindCheckboxes();
           }
         };
+      }
+      bind('btnFilterDisabled', () => {
+        showDisabledOnly = !showDisabledOnly;
+        render();
+      });
+      bind('btnResetRecommended', () => {
+        const culpritList = Array.isArray(state.culprits) && state.culprits.length
+          ? state.culprits
+          : (state.culprit ? [state.culprit] : []);
+        const culpritSet = new Set(culpritList);
+        const base = draftPlugins || state.plugins || [];
+        draftPlugins = base.map((p) =>
+          p.protected ? { ...p, disabled: false } : { ...p, disabled: culpritSet.has(p.id) }
+        );
+        state.selectionSaved = false;
+        filterQuery = '';
+        showDisabledOnly = false;
+        render();
       });
       bind('btnAuto', async () => {
         draftPlugins = null;
+        filterQuery = '';
+        showDisabledOnly = false;
         await post('/api/auto-bisect');
         if (state.phase === 'running') {
           pollTimer = setTimeout(refresh, 200);

@@ -1,4 +1,4 @@
-# dsh-plugin-bisect (v0.4.3)
+# dsh-plugin-bisect (v0.4.4)
 
 > **When a DSH update breaks a plugin and crashes startup, toggle Guard in the bottom-left sidebar, auto-bisect in isolation, and restart DSH with 1 click.**
 

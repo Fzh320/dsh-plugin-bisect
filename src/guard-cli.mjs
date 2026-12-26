@@ -36,6 +36,7 @@ import { startRecoveryUiServer } from './recovery-ui.mjs';
 import { startSetupUiServer } from './setup-ui.mjs';
 import {
   getWatchdogStatus,
+  recordWatchdogError,
   resolveCrashLogDirs,
   runWatchdogLoop,
   setGuardEnabled,
@@ -1355,6 +1356,8 @@ export function runDoctor({ dshHome, profile, cmdArgs = [], lang = 'zh' } = {}) 
   const activePlugins = mergedEntries.filter((p) => !p.disabled && !p.protected && !isSelfBisectPlugin(p));
   const hints = recentCrashLog ? extractErrorHints(recentCrashLog.contents) : [];
 
+  const watchdog = getWatchdogStatus(target.dshHome);
+
   return {
     dshHome: target.dshHome,
     profile: target.profile,
@@ -1372,6 +1375,7 @@ export function runDoctor({ dshHome, profile, cmdArgs = [], lang = 'zh' } = {}) 
     recentCrashLogPath: recentCrashLog?.filePath || null,
     crashHints: hints,
     launcher,
+    watchdog,
   };
 }
 
@@ -1471,7 +1475,7 @@ export async function openSetupUi({
     platform,
     openBrowser,
     cliPath: CLI_ENTRY_PATH,
-    version: '0.4.3',
+    version: '0.4.4',
     getDoctorSummary: () =>
       runDoctor({ dshHome: target.dshHome, profile: target.profile, lang }),
     buildLauncherPreview: (opts) => buildGuardLauncherSpec(opts),
@@ -1690,6 +1694,7 @@ export async function main(argv = process.argv.slice(2)) {
         `  Plugins: ${info.activePluginCount} testable (${info.bundlePluginCount} bundle, ${info.protectedCount} protected)`,
         `  Recent crash log: ${info.recentCrashLogPath || 'none'}`,
         `  Direct suspects: ${info.directSuspectIds.length ? info.directSuspectIds.join(', ') : 'none'}`,
+        `  Watchdog: ${info.watchdog.enabled ? (info.watchdog.running ? `running (pid ${info.watchdog.watchPid})` : 'enabled but not running') : 'disabled'}${info.watchdog.lastError ? ` | last error: ${info.watchdog.lastError}` : ''}`,
         `  Guard launcher: ${info.launcher.exists ? info.launcher.filePath : 'not installed'}`,
       ];
       process.stdout.write(`${lines.join('\n')}\n`);
@@ -1702,6 +1707,7 @@ export async function main(argv = process.argv.slice(2)) {
         `  插件数量：${info.activePluginCount} 个可排查插件（含 ${info.bundlePluginCount} 个 bundle 插件，${info.protectedCount} 个核心保护项）`,
         `  最近崩溃日志：${info.recentCrashLogPath || '无'}`,
         `  日志直接点名：${info.directSuspectIds.length ? info.directSuspectIds.join(', ') : '无'}`,
+        `  并行看门狗：${info.watchdog.enabled ? (info.watchdog.running ? `运行中（PID ${info.watchdog.watchPid}）` : '已开启但未运行') : '已关闭'}${info.watchdog.lastError ? ` | 最近错误：${info.watchdog.lastError}` : ''}`,
         `  独立启动入口：${info.launcher.exists ? info.launcher.filePath : '尚未生成'}`,
       ];
       process.stdout.write(`${lines.join('\n')}\n`);
@@ -1746,7 +1752,9 @@ export async function main(argv = process.argv.slice(2)) {
 
     const launchTokens = launchToUse ? splitCommandString(launchToUse) : [];
     let activeUi = null;
-    const outcome = await runWatchdogLoop({
+    let outcome;
+    try {
+      outcome = await runWatchdogLoop({
       dshHome: target.dshHome,
       profile: target.profile,
       cmdArgs: launchTokens,
@@ -1978,6 +1986,10 @@ export async function main(argv = process.argv.slice(2)) {
         }
       },
     });
+    } catch (err) {
+      recordWatchdogError(target.dshHome, `watch loop error: ${err?.message || String(err)}`);
+      throw err;
+    }
 
     if (activeUi) {
       try {

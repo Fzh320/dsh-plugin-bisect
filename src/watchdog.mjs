@@ -12,9 +12,38 @@ const DEFAULT_CLI_PATH = path.resolve(
 );
 
 const GUARD_CONFIG_FILENAME = 'bisect-guard.json';
+const WATCHDOG_LOG_FILENAME = 'bisect-watchdog.log';
+const MAX_WATCHDOG_LOG_BYTES = 64 * 1024;
 
 export function getGuardConfigPath(dshHome) {
   return path.join(dshHome, GUARD_CONFIG_FILENAME);
+}
+
+export function getWatchdogLogPath(dshHome) {
+  return path.join(dshHome, WATCHDOG_LOG_FILENAME);
+}
+
+export function appendWatchdogLog(dshHome, message) {
+  if (!dshHome || !message) return;
+  try {
+    fs.mkdirSync(dshHome, { recursive: true });
+    const logPath = getWatchdogLogPath(dshHome);
+    const line = `[${new Date().toISOString()}] ${String(message).trim()}\n`;
+    let existing = '';
+    if (fs.existsSync(logPath)) {
+      const stat = fs.statSync(logPath);
+      if (stat.size >= MAX_WATCHDOG_LOG_BYTES) {
+        const raw = fs.readFileSync(logPath, 'utf8');
+        existing = raw.slice(-Math.floor(MAX_WATCHDOG_LOG_BYTES / 2));
+      } else {
+        fs.appendFileSync(logPath, line, 'utf8');
+        return;
+      }
+    }
+    fs.writeFileSync(logPath, `${existing}${line}`, 'utf8');
+  } catch {
+    // non-fatal diagnostic log error
+  }
 }
 
 export function readGuardConfig(dshHome) {
@@ -25,6 +54,8 @@ export function readGuardConfig(dshHome) {
       profile: 'web',
       watchPid: null,
       targetPid: null,
+      lastError: '',
+      lastErrorAt: null,
       updatedAt: null,
     };
   }
@@ -35,6 +66,8 @@ export function readGuardConfig(dshHome) {
       profile: typeof raw?.profile === 'string' && raw.profile ? raw.profile : 'web',
       watchPid: Number.isInteger(raw?.watchPid) && raw.watchPid > 0 ? raw.watchPid : null,
       targetPid: Number.isInteger(raw?.targetPid) && raw.targetPid > 0 ? raw.targetPid : null,
+      lastError: typeof raw?.lastError === 'string' ? raw.lastError : '',
+      lastErrorAt: typeof raw?.lastErrorAt === 'string' ? raw.lastErrorAt : null,
       updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : null,
     };
   } catch {
@@ -43,6 +76,8 @@ export function readGuardConfig(dshHome) {
       profile: 'web',
       watchPid: null,
       targetPid: null,
+      lastError: '',
+      lastErrorAt: null,
       updatedAt: null,
     };
   }
@@ -70,6 +105,16 @@ export function isPidAlive(pid) {
   }
 }
 
+export function recordWatchdogError(dshHome, error) {
+  const msg = String(error?.message || error || '').trim().slice(0, 400);
+  if (!msg) return readGuardConfig(dshHome);
+  appendWatchdogLog(dshHome, `ERROR: ${msg}`);
+  return writeGuardConfig(dshHome, {
+    lastError: msg,
+    lastErrorAt: new Date().toISOString(),
+  });
+}
+
 export function getWatchdogStatus(dshHome) {
   const cfg = readGuardConfig(dshHome);
   const running = Boolean(cfg.watchPid && isPidAlive(cfg.watchPid));
@@ -79,8 +124,11 @@ export function getWatchdogStatus(dshHome) {
     watchPid: running ? cfg.watchPid : null,
     targetPid: running ? cfg.targetPid : null,
     profile: cfg.profile,
+    lastError: cfg.lastError || '',
+    lastErrorAt: cfg.lastErrorAt || null,
     updatedAt: cfg.updatedAt,
     configPath: getGuardConfigPath(dshHome),
+    logPath: getWatchdogLogPath(dshHome),
   };
 }
 
@@ -101,7 +149,7 @@ export function setGuardEnabled(dshHome, enabled, { profile = 'web' } = {}) {
   const saved = writeGuardConfig(dshHome, {
     enabled: nextEnabled,
     profile: profile || prev.profile || 'web',
-    ...(nextEnabled ? {} : { watchPid: null, targetPid: null }),
+    ...(nextEnabled ? {} : { watchPid: null, targetPid: null, lastError: '', lastErrorAt: null }),
   });
   return {
     ...saved,
@@ -202,16 +250,27 @@ export function spawnWatchdogSidecar({
     args.push('--launch-cmd', launchCmd);
   }
 
-  const child = spawnFn(nodeBin, args, {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true,
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      DSH_HOME: dshHome,
-    },
-  });
+  let child;
+  try {
+    child = spawnFn(nodeBin, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: '1',
+        DSH_HOME: dshHome,
+      },
+    });
+  } catch (err) {
+    recordWatchdogError(dshHome, `spawn failed: ${err?.message || String(err)}`);
+    throw err;
+  }
+  if (typeof child?.on === 'function') {
+    child.on('error', (err) => {
+      recordWatchdogError(dshHome, `watchdog process error: ${err?.message || String(err)}`);
+    });
+  }
   if (typeof child.unref === 'function') {
     child.unref();
   }
@@ -221,6 +280,8 @@ export function spawnWatchdogSidecar({
     profile: profile || cfg.profile || 'web',
     watchPid: child.pid || null,
     targetPid,
+    lastError: '',
+    lastErrorAt: null,
   });
 
   return {

@@ -18,6 +18,7 @@ import {
   createGuardLauncher,
   detectDshLaunchCandidates,
   extractErrorHints,
+  getWatchdogLogPath,
   getWatchdogStatus,
   inspectProbeResult,
   maxStepsFor,
@@ -26,8 +27,11 @@ import {
   parseCordisPatch,
   probeHealthUrl,
   readGuardConfig,
+  recordWatchdogError,
   redactReportText,
   removeGuardLauncher,
+  renderRecoveryDialogHtml,
+  renderSetupDialogHtml,
   runAutoProbeProcess,
   runPreflight,
   runWatchdogLoop,
@@ -684,11 +688,12 @@ test('startRecoveryUiServer enforces CSRF token, serves CSP-protected dialog, is
 });
 
 test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and profile override append', async () => {
-  // 1. cordis.patch.yml points to dsh-plugin-bisect/plugin matching package.json exports
+  // 1. cordis.patch.yml uses root package specifier so DSH 0.2.2-rc.1 loads dsh.client / client.js
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.4.3');
-  assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
+  assert.equal(pkgJson.version, '0.4.4');
+  assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect'/);
+  assert.doesNotMatch(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
 
   // 2. Windows .cmd/.bat quoting uses cmd.exe /d /s /c with verbatim arguments
@@ -1635,5 +1640,157 @@ test('v0.4.1 extreme cases (3 layers): multi-culprit bisect, conflict prune, bas
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('v0.4.4 fixes: root-path client entry, strict Cordis proxy, watchdog lastError/log, client.js closure/states, dark mode, and plugin filter bar', async () => {
+  // 1. Package root entry exports apply/inject/name for DSH 0.2.2-rc.1 exactPackageSpecifier()
+  const idx = await import('../src/index.mjs');
+  assert.equal(typeof idx.apply, 'function');
+  assert.equal(idx.name, 'dsh-plugin-bisect');
+  assert.deepEqual(idx.inject, ['connection']);
+
+  // 2. client.js includes complete onToggle deps, unreachable/busy UX, PID tooltip, and visibility pause
+  const clientCode = fs.readFileSync(path.resolve(process.cwd(), 'client.js'), 'utf8');
+  assert.match(clientCode, /\[refresh,\s*status\.busy,\s*status\.enabled,\s*status\.loading,\s*status\.running,\s*status\.unreachable\]/);
+  assert.match(clientCode, /守护: 失联/);
+  assert.match(clientCode, /处理中…/);
+  assert.match(clientCode, /visibilitychange/);
+
+  // 3. client.js degraded click sends enabled: true (retry, never mistakenly disabling)
+  const sentPayloads = [];
+  let loadedModule = null;
+  let hookStates = [];
+  let hookIdx = 0;
+  let registeredComp = null;
+  const mockReact = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (init) => {
+      const i = hookIdx++;
+      if (!(i in hookStates)) hookStates[i] = typeof init === 'function' ? init() : init;
+      const setState = (val) => {
+        hookStates[i] = typeof val === 'function' ? val(hookStates[i]) : val;
+      };
+      return [hookStates[i], setState];
+    },
+    useEffect: () => {},
+    useCallback: (fn) => fn,
+  };
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load: (def) => {
+          loadedModule = def.factory((mod) => {
+            if (mod === 'react') return mockReact;
+            throw new Error('Unexpected require: ' + mod);
+          });
+        },
+      },
+    },
+    document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+    fetch: async (url, opts) => {
+      sentPayloads.push({ url, body: opts?.body ? JSON.parse(opts.body) : null });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ enabled: true, running: true, watchPid: 4242, lastError: '' }),
+      };
+    },
+    setInterval,
+    clearInterval,
+  };
+  vm.runInNewContext(clientCode, sandbox);
+  loadedModule.apply({
+    slots: {
+      inject: (_name, fn) => fn(),
+      register: (_spec, Comp) => {
+        registeredComp = Comp;
+        return () => {};
+      },
+    },
+  });
+  hookStates = [
+    { enabled: true, running: false, watchPid: null, lastError: 'spawn EACCES', unreachable: false, loading: false, busy: false },
+  ];
+  hookIdx = 0;
+  const degradedBtn = registeredComp();
+  assert.match(degradedBtn.props.title, /spawn EACCES/);
+  assert.equal(degradedBtn.children[1].children[0], '守护: 异常');
+  await degradedBtn.props.onClick();
+  assert.equal(sentPayloads.length, 1);
+  assert.equal(sentPayloads[0].url, '/api/dsh-bisect.toggle');
+  assert.deepEqual(sentPayloads[0].body, { enabled: true });
+
+  // 4. Watchdog records lastError + log file on spawn failure, surfaces in doctor, clears on success/disable
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v044-'));
+  try {
+    const dshHome = path.join(tmpRoot, 'dsh');
+    fs.mkdirSync(path.join(dshHome, 'profiles', 'web'), { recursive: true });
+    setGuardEnabled(dshHome, true, { profile: 'web' });
+
+    const actions = applyBisectPlugin(
+      {
+        provide() {},
+        get command() {
+          throw new Error('cannot get property "command" without inject');
+        },
+      },
+      {
+        dshHome,
+        profile: 'web',
+        spawnFn: () => {
+          throw new Error('EACCES mock spawn denied');
+        },
+      },
+    );
+    const afterApplyErr = getWatchdogStatus(dshHome);
+    assert.match(afterApplyErr.lastError, /EACCES mock spawn denied/);
+    assert.ok(afterApplyErr.lastErrorAt);
+    assert.ok(fs.existsSync(getWatchdogLogPath(dshHome)));
+    assert.match(fs.readFileSync(getWatchdogLogPath(dshHome), 'utf8'), /EACCES mock spawn denied/);
+
+    const doc = runDoctor({ dshHome, profile: 'web', lang: 'zh' });
+    assert.equal(doc.watchdog.enabled, true);
+    assert.match(doc.watchdog.lastError, /EACCES mock spawn denied/);
+
+    const toggleErrRes = actions.toggleGuard(true);
+    assert.match(toggleErrRes.spawnError, /EACCES mock spawn denied/);
+    assert.match(toggleErrRes.lastError, /EACCES mock spawn denied/);
+
+    recordWatchdogError(dshHome, 'manual test error');
+    assert.equal(getWatchdogStatus(dshHome).lastError, 'manual test error');
+
+    spawnWatchdogSidecar({
+      dshHome,
+      profile: 'web',
+      targetPid: process.pid,
+      spawnFn: () => ({ pid: process.pid, unref() {}, on() {} }),
+    });
+    assert.equal(getWatchdogStatus(dshHome).lastError, '');
+
+    setGuardEnabled(dshHome, false, { profile: 'web' });
+    assert.equal(getWatchdogStatus(dshHome).lastError, '');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 5. Recovery & Setup dialogs include dark-mode CSS and minimal filter bar
+  const recoveryHtml = renderRecoveryDialogHtml({
+    token: 'tok',
+    lang: 'zh',
+    initialState: { phase: 'resolved', culprit: 'p1', culprits: ['p1'], plugins: [{ id: 'p1', name: 'p1', disabled: true, protected: false }] },
+  });
+  assert.match(recoveryHtml, /prefers-color-scheme:\s*dark/);
+  assert.match(recoveryHtml, /id="pluginFilterInput"/);
+  assert.match(recoveryHtml, /id="btnFilterDisabled"/);
+  assert.match(recoveryHtml, /id="btnResetRecommended"/);
+
+  const setupHtml = renderSetupDialogHtml({
+    token: 'tok',
+    lang: 'zh',
+    initialState: { version: '0.4.4', launcher: { exists: false } },
+  });
+  assert.match(setupHtml, /prefers-color-scheme:\s*dark/);
+  assert.match(setupHtml, /0\.4\.4/);
+});
+
 
 
