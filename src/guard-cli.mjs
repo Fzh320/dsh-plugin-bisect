@@ -571,6 +571,37 @@ export function createIsolatedDshHome({ sourceDshHome, profile, yaml }) {
   };
 }
 
+function writeTextFileAtomic(filePath, content) {
+  parseCordisPatch(content);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, 'wx');
+    fs.writeFileSync(fd, content, 'utf8');
+    try { fs.fsyncSync(fd); } catch {}
+    fs.closeSync(fd);
+    fd = null;
+    const delays = [10, 25, 50, 100, 150, 200, 250];
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        break;
+      } catch (err) {
+        if (!['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(err?.code) || attempt >= delays.length) {
+          throw err;
+        }
+        const waitMs = delays[attempt];
+        try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs); } catch {}
+      }
+    }
+  } catch (err) {
+    if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
 function executeProcess(
   command,
   args,
@@ -1497,7 +1528,7 @@ export async function runGuardMode({
               if (!savedBackupPath && fs.existsSync(target.patchPath)) {
                 savedBackupPath = createTimestampedBackup(target.patchPath) || '';
               }
-              fs.writeFileSync(target.patchPath, updatedYaml, 'utf8');
+              writeTextFileAtomic(target.patchPath, updatedYaml);
             }
             const disabledSet = new Set(disabledIds);
             const plugins = buildUiPlugins(updatedYaml, disabledSet, {
@@ -1641,7 +1672,7 @@ export async function runGuardMode({
       if (fs.existsSync(target.patchPath)) {
         backupPath = createTimestampedBackup(target.patchPath);
       }
-      fs.writeFileSync(target.patchPath, result.patchedYaml, 'utf8');
+      writeTextFileAtomic(target.patchPath, result.patchedYaml);
     }
 
     const report = buildIssueReport({
@@ -1859,7 +1890,7 @@ export async function openSetupUi({
     platform,
     openBrowser,
     cliPath: CLI_ENTRY_PATH,
-    version: '0.5.0',
+    version: '0.5.1',
     getDoctorSummary: () =>
       runDoctor({ dshHome: target.dshHome, profile: target.profile, lang: initialLang }),
     buildLauncherPreview: (opts) => buildGuardLauncherSpec(opts),
@@ -2384,7 +2415,7 @@ export async function runCrashRecoveryCycle({
         if (!savedBackupPath && fs.existsSync(target.patchPath)) {
           savedBackupPath = createTimestampedBackup(target.patchPath) || '';
         }
-        fs.writeFileSync(target.patchPath, updatedYaml, 'utf8');
+        writeTextFileAtomic(target.patchPath, updatedYaml);
         const plugins = buildPluginsList(updatedYaml, new Set(disabledIds), {
           preserveExistingDisabled: false,
           origDisabledIds,
@@ -2832,7 +2863,7 @@ export async function main(argv = process.argv.slice(2)) {
       if (fs.existsSync(target.patchPath)) {
         backupPath = createTimestampedBackup(target.patchPath);
       }
-      fs.writeFileSync(target.patchPath, result.patchedYaml, 'utf8');
+      writeTextFileAtomic(target.patchPath, result.patchedYaml);
     }
     const report = buildIssueReport({
       culprit: result.culprit,

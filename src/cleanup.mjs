@@ -9,6 +9,7 @@ import {
 import {
   getGuardConfigPath,
   getHostHeartbeatPath,
+  getLegacyHostHeartbeatPath,
   getProcessStartTimeMs,
   getWatchdogLogPath,
   isPidAlive,
@@ -209,7 +210,10 @@ export function runCleanup({
       continue;
     }
     if (!candidateWatchdogs.has(proc.pid)) {
-      candidateWatchdogs.set(proc.pid, { commandLine: proc.commandLine, startedAt: null });
+      candidateWatchdogs.set(proc.pid, {
+        commandLine: proc.commandLine,
+        startedAt: getProcessStartTimeMs(proc.pid, { platform, spawnSyncFn }),
+      });
     }
   }
   const liveWatchdogMatches = (pid) =>
@@ -227,10 +231,14 @@ export function runCleanup({
       Number.isFinite(info.startedAt) && info.startedAt > 0
         ? isSameProcess(pid, info.startedAt, {
             queryStartTimeFn: (p) => getProcessStartTimeMs(p, { platform, spawnSyncFn }),
+            isAliveFn: () => true,
           })
-        : true;
+        : false;
     if (!cmdOk || !startOk) {
-      result.skippedWatchdogs.push({ pid, reason: cmdOk ? 'identity_mismatch' : 'unverified_command' });
+      result.skippedWatchdogs.push({
+        pid,
+        reason: !cmdOk ? 'unverified_command' : 'unverified_identity',
+      });
       continue;
     }
     // Confirm the live process still has this exact plugin/home/profile command
@@ -248,7 +256,10 @@ export function runCleanup({
       continue;
     }
     try {
-      killFn(pid);
+      if (!killFn(pid)) {
+        result.skippedWatchdogs.push({ pid, reason: 'kill_failed' });
+        continue;
+      }
       result.stoppedWatchdogs.push({ pid });
     } catch {
       result.skippedWatchdogs.push({ pid, reason: 'kill_failed' });
@@ -276,7 +287,10 @@ export function runCleanup({
       continue;
     }
     try {
-      killFn(proc.pid);
+      if (!killFn(proc.pid)) {
+        result.skippedWindows.push({ pid: proc.pid, reason: 'kill_failed' });
+        continue;
+      }
       result.closedRecoveryWindows.push({ pid: proc.pid });
     } catch {
       result.skippedWindows.push({ pid: proc.pid, reason: 'kill_failed' });
@@ -311,7 +325,8 @@ export function runCleanup({
 
   // 4) Remove our state / heartbeat / log files and our dsh-bisect-* temp dirs.
   const files = [
-    getHostHeartbeatPath(dshHome),
+    getHostHeartbeatPath(dshHome, targetProfile),
+    getLegacyHostHeartbeatPath(dshHome),
     getWatchdogLogPath(dshHome),
   ];
   if (!dryRun) {

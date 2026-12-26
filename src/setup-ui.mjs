@@ -681,14 +681,14 @@ export async function startSetupUiServer({
   platform = process.platform,
   openBrowser = true,
   cliPath,
-  version = '0.5.0',
+  version = '0.5.1',
   getDoctorSummary,
   buildLauncherPreview = buildGuardLauncherSpec,
   onRestoreBackup,
   onOpenRecoveryPreview,
 } = {}) {
   const token = crypto.randomBytes(16).toString('hex');
-  const resolvedPlatform = normalizePlatform(process.platform);
+  const resolvedPlatform = normalizePlatform(platform);
   const candidates = detectDshLaunchCandidates({ platform: resolvedPlatform, dshHome });
   const initialCmd =
     launchCmd ||
@@ -794,18 +794,44 @@ export async function startSetupUiServer({
   });
 
   const readBody = (req) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const chunks = [];
       let total = 0;
+      let tooLarge = false;
       req.on('data', (c) => {
         total += c.length;
-        if (total <= 65536) chunks.push(c);
+        if (total > 65536) {
+          tooLarge = true;
+          return;
+        }
+        chunks.push(c);
       });
+      req.on('error', reject);
       req.on('end', () => {
-        try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
-        } catch {
+        if (tooLarge) {
+          const err = new Error('payload_too_large');
+          err.statusCode = 413;
+          reject(err);
+          return;
+        }
+        const raw = Buffer.concat(chunks).toString('utf8').trim();
+        if (!raw) {
           resolve({});
+          return;
+        }
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            const err = new Error('invalid_json');
+            err.statusCode = 400;
+            reject(err);
+            return;
+          }
+          resolve(parsed);
+        } catch {
+          const err = new Error('invalid_json');
+          err.statusCode = 400;
+          reject(err);
         }
       });
     });
@@ -819,6 +845,21 @@ export async function startSetupUiServer({
         'X-Content-Type-Options': 'nosniff',
       });
       res.end(JSON.stringify(data));
+    };
+
+    const hostHeader = String(req.headers.host || '');
+    if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(hostHeader)) {
+      sendJson(403, { ok: false, error: 'invalid_host' });
+      return;
+    }
+
+    const readBodySafe = async (request, response) => {
+      try {
+        return await readBody(request);
+      } catch (err) {
+        sendJson(err?.statusCode === 413 ? 413 : 400, { ok: false, error: err?.message || 'invalid_json' });
+        return null;
+      }
     };
 
     if (handleAppIconRequest(req, res, reqPath)) {
@@ -855,7 +896,8 @@ export async function startSetupUiServer({
     }
 
     if (req.method === 'POST' && reqPath === '/api/preview') {
-      const body = await readBody(req);
+      const body = await readBodySafe(req, res);
+      if (body === null) return;
       if (typeof body.launchCmd === 'string') currentPrefs.launchCmd = body.launchCmd;
       if (typeof body.outDir === 'string') currentPrefs.outDir = body.outDir;
       if (typeof body.useUi === 'boolean') currentPrefs.useUi = body.useUi;
@@ -871,7 +913,8 @@ export async function startSetupUiServer({
     }
 
     if (req.method === 'POST' && reqPath === '/api/guard-settings') {
-      const body = await readBody(req);
+      const body = await readBodySafe(req, res);
+      if (body === null) return;
       const activeLang = resolveActiveLang();
       const targetProfile = (getDoctorSummary ? getDoctorSummary().profile : null) || profile || 'web';
       const allowOsWrite = Boolean(autoStartDir) || !process.env.NODE_TEST_CONTEXT;
@@ -936,7 +979,8 @@ export async function startSetupUiServer({
     }
 
     if (req.method === 'POST' && reqPath === '/api/install-launcher') {
-      const body = await readBody(req);
+      const body = await readBodySafe(req, res);
+      if (body === null) return;
       if (typeof body.launchCmd === 'string' && body.launchCmd.trim()) {
         currentPrefs.launchCmd = body.launchCmd.trim();
       }
@@ -986,7 +1030,8 @@ export async function startSetupUiServer({
     }
 
     if (req.method === 'POST' && reqPath === '/api/remove-launcher') {
-      const body = await readBody(req);
+      const body = await readBodySafe(req, res);
+      if (body === null) return;
       if (typeof body.outDir === 'string' && body.outDir.trim()) {
         currentPrefs.outDir = body.outDir.trim();
       }
@@ -1019,7 +1064,8 @@ export async function startSetupUiServer({
     }
 
     if (req.method === 'POST' && reqPath === '/api/cleanup') {
-      const body = await readBody(req);
+      const body = await readBodySafe(req, res);
+      if (body === null) return;
       const activeLang = resolveActiveLang();
       const doctor = getDoctorSummary ? getDoctorSummary() : { profile: profile || 'web' };
       const res = runCleanup({

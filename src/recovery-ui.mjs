@@ -2062,18 +2062,44 @@ export async function startRecoveryUiServer({
   });
 
   const readJsonBody = (req) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const chunks = [];
       let total = 0;
+      let tooLarge = false;
       req.on('data', (c) => {
         total += c.length;
-        if (total <= 65536) chunks.push(c);
+        if (total > 65536) {
+          tooLarge = true;
+          return;
+        }
+        chunks.push(c);
       });
+      req.on('error', reject);
       req.on('end', () => {
-        try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
-        } catch {
+        if (tooLarge) {
+          const err = new Error('payload_too_large');
+          err.statusCode = 413;
+          reject(err);
+          return;
+        }
+        const raw = Buffer.concat(chunks).toString('utf8').trim();
+        if (!raw) {
           resolve({});
+          return;
+        }
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            const err = new Error('invalid_json');
+            err.statusCode = 400;
+            reject(err);
+            return;
+          }
+          resolve(parsed);
+        } catch {
+          const err = new Error('invalid_json');
+          err.statusCode = 400;
+          reject(err);
         }
       });
     });
@@ -2124,6 +2150,21 @@ export async function startRecoveryUiServer({
       res.end(JSON.stringify(data));
     };
 
+    const hostHeader = String(req.headers.host || '');
+    if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(hostHeader)) {
+      sendJson(403, { error: 'invalid_host' });
+      return;
+    }
+
+    const readJsonOrRespond = async (request, response) => {
+      try {
+        return await readJsonBody(request);
+      } catch (err) {
+        sendJson(err?.statusCode === 413 ? 413 : 400, { error: err?.message || 'invalid_json' });
+        return null;
+      }
+    };
+
     if (handleAppIconRequest(req, res, reqPath)) {
       return;
     }
@@ -2162,7 +2203,8 @@ export async function startRecoveryUiServer({
     if (isUserClose && reqToken !== token) {
       // pagehide cannot set request headers, so the close beacon carries its
       // token in the POST body instead of the URL query string.
-      userCloseBody = await readJsonBody(req);
+      userCloseBody = await readJsonOrRespond(req, res);
+      if (userCloseBody === null) return;
     }
     const userCloseToken =
       userCloseBody && typeof userCloseBody.token === 'string' ? userCloseBody.token : '';
@@ -2274,7 +2316,8 @@ export async function startRecoveryUiServer({
         sendJson(200, state);
         return;
       }
-      const body = await readJsonBody(req);
+      const body = await readJsonOrRespond(req, res);
+      if (body === null) return;
       if (state.phase === 'auto_closed') {
         sendJson(200, state);
         return;
@@ -2316,7 +2359,11 @@ export async function startRecoveryUiServer({
         sendJson(200, state);
         return;
       }
-      const closeBody = userCloseBody || (await readJsonBody(req));
+      let closeBody = userCloseBody;
+      if (!closeBody) {
+        closeBody = await readJsonOrRespond(req, res);
+        if (closeBody === null) return;
+      }
       if (state.phase === 'auto_closed') {
         sendJson(200, state);
         return;

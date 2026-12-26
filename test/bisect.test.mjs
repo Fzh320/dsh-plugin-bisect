@@ -714,7 +714,7 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
   // 1. cordis.patch.yml uses root package specifier so DSH 0.2.2-rc.1 loads dsh.client / client.js
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.5.0');
+  assert.equal(pkgJson.version, '0.5.1');
   assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect'/);
   assert.doesNotMatch(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
@@ -1774,7 +1774,8 @@ test('v0.4.4 fixes: root-path client entry, strict Cordis proxy, watchdog lastEr
     { enabled: true, running: false, watchPid: null, lastError: 'spawn EACCES', unreachable: false, loading: false, busy: false },
   ];
   hookIdx = 0;
-  const degradedBtn = registeredComp();
+  const degradedControls = registeredComp();
+  const degradedBtn = degradedControls.children[0];
   assert.match(degradedBtn.props.title, /spawn EACCES/);
   assert.equal(degradedBtn.children[1].children[0], '守护: 异常');
   await degradedBtn.props.onClick();
@@ -2611,12 +2612,12 @@ test('v0.4.7 fixes: pre-disabled plugin preservation, theme-color 4:3 chrome, au
     });
     enStates = [{ enabled: false, running: false, watchPid: null, lastError: '', langPreference: 'auto', unreachable: false, loading: false, busy: false }];
     enHookIdx = 0;
-    const btnOffEn = enComp();
+    const btnOffEn = enComp().children[0];
     assert.equal(btnOffEn.children[1].children[0], 'Guard: Off');
 
     enStates = [{ enabled: true, running: true, watchPid: 123, lastError: '', lang: 'en', langPreference: 'en', unreachable: false, loading: false, busy: false }];
     enHookIdx = 0;
-    const btnOnEn = enComp();
+    const btnOnEn = enComp().children[0];
     assert.equal(btnOnEn.children[1].children[0], 'Guard: On');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -2972,11 +2973,11 @@ test('v0.4.9: host heartbeat detects a healthy same-profile host and marks clean
       setIntervalFn: () => ({ unref() {} }),
       clearIntervalFn: () => { cleared = true; },
     });
-    assert.ok(fs.existsSync(getHostHeartbeatPath(dshHome)));
+    assert.ok(fs.existsSync(getHostHeartbeatPath(dshHome, 'desktop')));
     hb.stop();
     assert.equal(cleared, true);
     assert.ok(isHostHealthy({ dshHome, profile: 'desktop', now: Date.now(), isAlive: () => true }) === false);
-    const raw = JSON.parse(fs.readFileSync(getHostHeartbeatPath(dshHome), 'utf8'));
+    const raw = JSON.parse(fs.readFileSync(getHostHeartbeatPath(dshHome, 'desktop'), 'utf8'));
     assert.equal(raw.hostPid, process.pid);
     assert.ok(raw.exitedAt);
   } finally {
@@ -3147,9 +3148,15 @@ test('v0.4.9: cleanup stops only verified own processes and preserves user files
     fs.mkdirSync(path.join(tempDir, 'user-own-folder'), { recursive: true });
     fs.writeFileSync(path.join(tempDir, 'user-own-folder', 'keep.txt'), 'keep', 'utf8');
 
-    writeGuardConfig(dshHome, { enabled: true, autoStart: true, profile: 'desktop', watchPid: 5001 });
-    enableAutoStart({ autoStartDir, dshHome, profile: 'desktop', cliPath });
-    createGuardLauncher({ dshHome, profile: 'desktop', outDir, cliPath });
+    writeGuardConfig(dshHome, {
+      enabled: true,
+      autoStart: true,
+      profile: 'desktop',
+      watchPid: 5001,
+      watchStartedAt: Date.parse('2026-01-01T00:00:00.000Z'),
+    });
+    enableAutoStart({ platform: 'win32', autoStartDir, dshHome, profile: 'desktop', cliPath });
+    createGuardLauncher({ platform: 'win32', dshHome, profile: 'desktop', outDir, cliPath });
     writeHostHeartbeat(dshHome, { profile: 'desktop', hostPid: process.pid, startedAt: 1, now: Date.now() });
     fs.writeFileSync(getWatchdogLogPath(dshHome), 'log\n', 'utf8');
 
@@ -3169,6 +3176,9 @@ test('v0.4.9: cleanup stops only verified own processes and preserves user files
       if (joined.includes('Get-CimInstance Win32_Process | Select-Object')) {
         return { stdout: JSON.stringify(processRows), status: 0 };
       }
+      if (joined.includes('Get-Process -Id 5001')) {
+        return { stdout: '2026-01-01T00:00:00.000Z', status: 0 };
+      }
       if (joined.includes('ProcessId = 5001') && joined.includes('.CommandLine')) {
         return { stdout: watchdogCmd, status: 0 };
       }
@@ -3186,7 +3196,7 @@ test('v0.4.9: cleanup stops only verified own processes and preserves user files
       outDir,
       cliPath,
       tempDir,
-      killFn: (pid) => { killed.push(pid); },
+      killFn: (pid) => { killed.push(pid); return true; },
       spawnSyncFn,
     });
 
@@ -3195,11 +3205,11 @@ test('v0.4.9: cleanup stops only verified own processes and preserves user files
     assert.deepEqual(res.closedRecoveryWindows.map((x) => x.pid), [6001]);
     assert.ok(!killed.includes(5002));
     assert.ok(!killed.includes(6002));
-    assert.ok(res.removedFiles.some((x) => x.path === getHostHeartbeatPath(dshHome) && x.removed));
+    assert.ok(res.removedFiles.some((x) => x.path === getHostHeartbeatPath(dshHome, 'desktop') && x.removed));
     assert.ok(res.removedFiles.some((x) => x.path === getWatchdogLogPath(dshHome) && x.removed));
     assert.equal(res.guardConfigRemoved, true);
-    assert.ok(!fs.existsSync(getHostHeartbeatPath(dshHome)));
-    assert.equal(fs.existsSync(getAutoStartStatus({ autoStartDir, dshHome, profile: 'desktop' }).filePath), false);
+    assert.ok(!fs.existsSync(getHostHeartbeatPath(dshHome, 'desktop')));
+    assert.equal(fs.existsSync(getAutoStartStatus({ platform: 'win32', autoStartDir, dshHome, profile: 'desktop' }).filePath), false);
     assert.ok(!fs.existsSync(path.join(tempDir, 'dsh-bisect-old-isolated-home')));
     assert.equal(fs.readFileSync(path.join(tempDir, 'user-own-folder', 'keep.txt'), 'utf8'), 'keep');
     assert.equal(fs.readFileSync(path.join(profileDir, 'user-notes.md'), 'utf8'), 'do not delete');

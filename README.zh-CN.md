@@ -1,4 +1,4 @@
-# dsh-plugin-bisect (v0.5.0)
+# dsh-plugin-bisect (v0.5.1)
 
 > **显式同意后才开启的防崩溃守护：接管并关闭原生错误弹窗，在隔离环境中自动排查问题插件，恢复健康前保持恢复窗口可用，恢复后约 4 秒无异常自动关闭并一键应用并重启 DSH。**
 
@@ -11,11 +11,13 @@
 ### 方案 A（推荐 · 原生插件）
 
 1. **安装为 DSH 插件（`dsh-plugin-bisect`）**：
+   - **npm 包尚未发布**（在 npm 上返回 404）。请从 GitHub Release 下载 `dsh-plugin-bisect-v0.5.1.zip`，解压后把 `dsh-plugin-bisect` 文件夹放到当前 DSH profile 的 `node_modules/dsh-plugin-bisect`（或通过 DSH 插件管理器以本地插件方式安装），重启 DSH 并在插件管理里确认 `dsh-plugin-bisect` 已启用。
+   - 需要 Node.js >= 18，以及 Cordis 服务端契约包含 `inject = ['connection']` 的较新 DSH 版本（插件基于 DSH 0.2.x 开发与测试，其他版本未验证）。
    - 首次加载弹出显式同意窗口：**开启防崩守护**（默认勾选）与 **随系统启动**（默认不勾，依赖守护）。选择 **暂不开启** 会记住拒绝并保持全部关闭；尚未表态前点击左下角开关或设置按钮会重新打开同意窗口。
    - 服务端遵循 Cordis 4 契约声明 `inject = ['connection']`，提供 `/api/dsh-bisect.status`、`/api/dsh-bisect.toggle`、`/api/dsh-bisect.consent`、`/api/dsh-bisect.ack-notice` 与 `/api/dsh-bisect.open-setup` 接口。
 2. **持久看门狗、主机心跳与原生报错接管**：
    - 用户同意后才会拉起持久看门狗（`--watch`）及可选的系统登录自启守护（`--watch-daemon`），注入 `ELECTRON_RUN_AS_NODE=1` 并在窗口标题栏嵌入 `16/24/32/48/64/128/256` 多尺寸高清晰护盾图标。
-   - 插件按 profile 写入主机心跳 `bisect-host.json`（约每 1.2 秒；超过 6 秒视为过期；正常退出写入退出标记）。恢复窗口只有在同一 profile 连续健康约 4 秒（或守护被关闭）后才自动关闭。
+   - 插件按 profile 写入主机心跳 `bisect-host-<profile>.json`（约每 1.2 秒；超过 6 秒视为过期；正常退出写入退出标记），旧 `bisect-host.json` 仍作为兼容回退读取。恢复窗口只有在同一 profile 连续健康约 4 秒（或守护被关闭）后才自动关闭。
    - 检测到崩溃且存在有效重启路径时，自动温和关闭 DSH 原生红色报错弹窗，弹出屏幕居中 `600×500` 的卡片式恢复窗口；恢复尚未完成时窗口被误关会自动唤醒。
 3. **恢复窗口生命周期与安全清理**：
    - Windows 上若 DSH 自带的 Electron 运行时可用，恢复窗口使用无边框 Electron 窗口与页面自绘标题栏（最小化/关闭按钮）；Electron 不可用时自动回退到 Edge/Chrome `--app` 窗口。
@@ -29,62 +31,66 @@
 ### 方案 B（备用 · 桌面独立设置与防崩启动器）
 
 如需调整开关与开机自启设置、切换语言或在桌面创建独立防崩启动器：
-- Windows: 双击包内的 `DSH Guard Setup.cmd`（或终端运行 `npx dsh-plugin-bisect --setup`）
+- Windows: 双击包内的 `DSH Guard Setup.cmd`（或终端运行 `node "<解压目录>/bin/dsh-plugin-bisect.mjs" --setup`）
 - macOS: 双击包内的 `DSH Guard Setup.command`
-- Linux: 终端运行 `npx dsh-plugin-bisect --setup`（或 `--launcher-ui`）
+- Linux: 终端运行 `node "<解压目录>/bin/dsh-plugin-bisect.mjs" --setup`（或 `--launcher-ui`）
 
 可在本地配置向导中随时开启/关闭「防崩守护」「开机自启守护」、切换界面语言（自动 / 中文 / English）或创建「DSH Guard」桌面快捷方式（首次同意需先在主界面弹窗确认）。
 
 ## 一键清理与卸载
 
-不需要单独写卸载程序。在终端运行：
+不需要单独写卸载程序。在解压后的插件目录（或 git 仓库目录）运行：
 
 ```bash
-npx dsh-plugin-bisect --cleanup
+node "<解压目录>/bin/dsh-plugin-bisect.mjs" --cleanup
 # 等价别名
-npx dsh-plugin-bisect --uninstall
+node "<解压目录>/bin/dsh-plugin-bisect.mjs" --uninstall
 ```
 
-清理会：仅停止通过命令行与启动时间核对过的自家看门狗、按 `dsh-bisect-ui-window` 标记关闭自家恢复窗口、移除带标记的开机自启与桌面启动器、删除 `bisect-guard.json`、`bisect-host.json`、`bisect-watchdog.log` 以及临时目录里的 `dsh-bisect-*`。**不会删除你的文件、DSH profile 或 DSH 数据。**
+清理会：仅停止通过命令行与启动时间核对过的自家看门狗（核对不了身份或停止失败则跳过并记录）、按 `dsh-bisect-ui-window` 标记关闭自家恢复窗口（同样检查停止结果）、移除带标记的开机自启与桌面启动器、删除 `bisect-guard.json`、`bisect-host-<profile>.json`、旧版 `bisect-host.json`、`bisect-watchdog.log` 以及临时目录里的 `dsh-bisect-*`。**不会删除你的文件、DSH profile 或 DSH 数据。**
 
 要彻底移除插件：先在 DSH 插件管理里移除本插件（停止注入前端 UI），再跑一次清理以停掉看门狗和开机自启；若是从 zip 安装，最后删除解压出来的插件目录即可。
 
 ## 命令行工具（零第三方依赖 · Node.js >= 18）
 
+npm 包**尚未发布**（npm 返回 404），所以目前 `npx dsh-plugin-bisect` 不可用。请使用 Release zip 或 git 仓库，按下面方式运行：
+
 ```bash
 # 通过命令行开启 / 关闭防崩溃守护偏好（开启即视为同意）
-npx dsh-plugin-bisect --enable-guard
-npx dsh-plugin-bisect --disable-guard
+node "<解压目录>/bin/dsh-plugin-bisect.mjs" --enable-guard
+node "<解压目录>/bin/dsh-plugin-bisect.mjs" --disable-guard
 
 # 会话看门狗或开机常驻守护进程模式
-npx dsh-plugin-bisect --watch --pid <dshPid> [--pid-started-at <ms>] [--launch-cmd "<dsh启动命令>"]
-npx dsh-plugin-bisect --watch-daemon
+node "<解压目录>/bin/dsh-plugin-bisect.mjs" --watch --pid <dshPid> [--pid-started-at <ms>] [--launch-cmd "<dsh启动命令>"]
+node "<解压目录>/bin/dsh-plugin-bisect.mjs" --watch-daemon
 
 # 打开本地设置向导（守护设置 / 开机自启 / 语言 / 清理；首次同意在主界面弹窗完成）
-npx dsh-plugin-bisect --setup
+node "<解压目录>/bin/dsh-plugin-bisect.mjs" --setup
 
 # 停止看门狗、关闭恢复窗口、移除自启/启动器、清理状态与临时目录
-npx dsh-plugin-bisect --cleanup
-npx dsh-plugin-bisect --uninstall
+node "<解压目录>/bin/dsh-plugin-bisect.mjs" --cleanup
+node "<解压目录>/bin/dsh-plugin-bisect.mjs" --uninstall
 
 # 包裹某次启动（自主检测退出码、超时、致命日志与健康探针）
-npx dsh-plugin-bisect --guard --ui --health-url "http://127.0.0.1:3000/" --timeout-ms 15000 -- <你的 DSH 启动命令>
+node "<解压目录>/bin/dsh-plugin-bisect.mjs" --guard --ui --health-url "http://127.0.0.1:3000/" --timeout-ms 15000 -- <你的 DSH 启动命令>
 
 # 预览本地崩溃恢复弹窗（含故障标签、系统内置与核心保护演示，不改真实文件）
-npx dsh-plugin-bisect --preview-ui
+node "<解压目录>/bin/dsh-plugin-bisect.mjs" --preview-ui
 
 # 只读体检当前 profile、备份、bundle 插件与最近崩溃日志
-npx dsh-plugin-bisect --doctor
+node "<解压目录>/bin/dsh-plugin-bisect.mjs" --doctor
 
 # 一键恢复最近一次备份
-npx dsh-plugin-bisect --restore
+node "<解压目录>/bin/dsh-plugin-bisect.mjs" --restore
 ```
 
 ## 跨平台说明
 
-- **Windows**：完整实现并做过真机验证（`.cmd` 自启、Startup 目录、PowerShell 进程启动时间/命令行校验、高 DPI 独立窗口）。`.cmd` 快捷方式里的 Node 需要写绝对路径。
+- **Windows**：完整实现并在 v0.5.0 做过真机验证（`.cmd` 自启、Startup 目录、PowerShell 进程启动时间/命令行校验、高 DPI 独立窗口）；v0.5.1 的改动由单元测试与 Windows CI 覆盖，未重新做真机桌面走查。`.cmd` 快捷方式里的 Node 需要写绝对路径。
 - **macOS**：已实现 LaunchAgent `.plist`、`.command` 启动器和 POSIX `ps` 身份校验；恢复窗口优先找已安装的 Chromium 系浏览器用 `--app`，否则回退默认浏览器。相关分支用平台参数覆盖做了单元测试，但尚未在真实 macOS 机器验证。
-- **Linux**：已实现 `.desktop` 自启、`ps` / `/proc` 身份校验及同样的 Chromium `--app` / 浏览器回退逻辑；尚未在真实 Linux 桌面验证。
+- **Linux**：已实现 `.desktop` 自启、`ps` / `/proc` 身份校验及同样的 Chromium `--app` / 浏览器回退逻辑；单元测试与 CI 在 Ubuntu 上运行，但尚未在真实 Linux 桌面验证。
+- CI 在 Ubuntu（Node 18/20/22）与 Windows（Node 22）上运行单元测试。
+- `bisect-guard.json` 设置文件按 `DSH_HOME` 共享（跨进程锁 + 原子替换防止丢失更新），主机心跳按 profile 隔离（`bisect-host-<profile>.json`）。
 - 无原生编译产物、无第三方运行时依赖；要求 Node.js >= 18 且能拿到 DSH 启动命令。
 
 ## 手工测试方案（未自动执行）
@@ -108,7 +114,10 @@ npx dsh-plugin-bisect --restore
 
 - **必须显式同意**：首次运行不会自动开启守护或开机自启；只有明确同意才启用，拒绝会被持久化记住。
 - 全程以纯 `.mjs` 脚本在本机 Node.js 运行时下运行（`process.execPath` + `windowsHide: true`），开机自启仅在用户启动目录（`Startup` / `LaunchAgents` / `~/.config/autostart`）写入带显式标记的可读脚本，可在终端运行 `npx dsh-plugin-bisect --cleanup` 清理。
-- 进程控制前先校验命令行/标记与 PID 启动时间，避免误杀其他进程或用户浏览器。
+- 进程控制前先校验命令行/标记与 PID 启动时间，避免误杀其他进程或用户浏览器；身份无法核对或停止失败时跳过并记录。
+- 恢复配置写入前重新解析 YAML 校验，使用临时文件 + fsync + 重试 rename 原子替换，绝不为覆盖旧文件先删除旧备份。
+- 本地 HTTP 服务校验 Host 仅允许 loopback，拒绝超限或非法 JSON 请求体（413/400），动作接口要求每次启动随机生成的 token。
+- 只在 Windows 做过真机桌面走查；macOS/Linux 未在真实机器验证，不宣称三平台实测。
 
 ## 本地测试
 

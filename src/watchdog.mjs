@@ -15,7 +15,7 @@ const DEFAULT_CLI_PATH = path.resolve(
 
 const GUARD_CONFIG_FILENAME = 'bisect-guard.json';
 const WATCHDOG_LOG_FILENAME = 'bisect-watchdog.log';
-const HOST_HEARTBEAT_FILENAME = 'bisect-host.json';
+const LEGACY_HOST_HEARTBEAT_FILENAME = 'bisect-host.json';
 const MAX_WATCHDOG_LOG_BYTES = 64 * 1024;
 
 /** Version of the first-run consent flow. Bump to re-ask after a policy change. */
@@ -31,8 +31,18 @@ export function getGuardConfigPath(dshHome) {
   return path.join(dshHome, GUARD_CONFIG_FILENAME);
 }
 
-export function getHostHeartbeatPath(dshHome) {
-  return path.join(dshHome, HOST_HEARTBEAT_FILENAME);
+function sanitizeProfileSegment(profile) {
+  const raw = String(profile || 'web').trim();
+  const safe = raw.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64);
+  return safe || 'web';
+}
+
+export function getHostHeartbeatPath(dshHome, profile = 'web') {
+  return path.join(dshHome, `bisect-host-${sanitizeProfileSegment(profile)}.json`);
+}
+
+export function getLegacyHostHeartbeatPath(dshHome) {
+  return path.join(dshHome, LEGACY_HOST_HEARTBEAT_FILENAME);
 }
 
 export function getWatchdogLogPath(dshHome) {
@@ -268,18 +278,49 @@ function writeJsonAtomic(filePath, value) {
   }
 }
 
+function withGuardConfigLock(dshHome, fn) {
+  const lockPath = `${getGuardConfigPath(dshHome)}.lock`;
+  fs.mkdirSync(dshHome, { recursive: true });
+  const deadline = Date.now() + 3000;
+  let fd = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lockPath, 'wx');
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > 15000) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {}
+      if (Date.now() >= deadline) throw new Error('guard_config_lock_timeout');
+      sleepSync(15);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(lockPath); } catch {}
+  }
+}
+
 export function writeGuardConfig(dshHome, patch = {}) {
-  const prev = readGuardConfig(dshHome);
-  const next = {
-    ...prev,
-    ...patch,
-    ...(patch.langPreference !== undefined
-      ? { langPreference: normalizeLangPreference(patch.langPreference) }
-      : {}),
-    updatedAt: new Date().toISOString(),
-  };
-  writeJsonAtomic(getGuardConfigPath(dshHome), next);
-  return next;
+  return withGuardConfigLock(dshHome, () => {
+    const prev = readGuardConfig(dshHome);
+    const next = {
+      ...prev,
+      ...patch,
+      ...(patch.langPreference !== undefined
+        ? { langPreference: normalizeLangPreference(patch.langPreference) }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    writeJsonAtomic(getGuardConfigPath(dshHome), next);
+    return next;
+  });
 }
 
 export function isPidAlive(pid) {
@@ -369,10 +410,13 @@ export function isSameProcess(
  * Cross-process heartbeat written by each running DSH host. A recovery UI uses it
  * to detect that the same profile has come back healthy (not just a new PID).
  */
-export function readHostHeartbeat(dshHome) {
+export function readHostHeartbeat(dshHome, profile = 'web') {
   if (!dshHome) return null;
   try {
-    const raw = JSON.parse(fs.readFileSync(getHostHeartbeatPath(dshHome), 'utf8'));
+    const primary = getHostHeartbeatPath(dshHome, profile);
+    const legacy = getLegacyHostHeartbeatPath(dshHome);
+    const filePath = fs.existsSync(primary) ? primary : legacy;
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     const hostPid = Number.isInteger(raw?.hostPid) && raw.hostPid > 0 ? raw.hostPid : null;
     const heartbeatAt = Number.isFinite(raw?.heartbeatAt) ? raw.heartbeatAt : null;
     if (!hostPid || !heartbeatAt) return null;
@@ -393,7 +437,7 @@ export function writeHostHeartbeat(
   { profile = 'web', hostPid = process.pid, startedAt, exitedAt = null, now = Date.now() } = {},
 ) {
   if (!dshHome) return null;
-  const prev = readHostHeartbeat(dshHome);
+  const prev = readHostHeartbeat(dshHome, profile);
   const resolvedStartedAt =
     Number.isFinite(startedAt)
       ? startedAt
@@ -407,7 +451,7 @@ export function writeHostHeartbeat(
     heartbeatAt: now,
     exitedAt,
   };
-  writeJsonAtomic(getHostHeartbeatPath(dshHome), payload);
+  writeJsonAtomic(getHostHeartbeatPath(dshHome, payload.profile), payload);
   return payload;
 }
 
@@ -416,7 +460,7 @@ export function markHostExited(
   { profile = 'web', hostPid = process.pid, now = Date.now() } = {},
 ) {
   if (!dshHome) return null;
-  const prev = readHostHeartbeat(dshHome);
+  const prev = readHostHeartbeat(dshHome, profile);
   if (!prev || prev.hostPid !== hostPid) return prev;
   return writeHostHeartbeat(dshHome, {
     profile: profile || prev.profile,
@@ -435,7 +479,7 @@ export function isHostHealthy({
   isAlive = isPidAlive,
   heartbeat,
 } = {}) {
-  const hb = heartbeat !== undefined ? heartbeat : readHostHeartbeat(dshHome);
+  const hb = heartbeat !== undefined ? heartbeat : readHostHeartbeat(dshHome, profile);
   if (!hb || hb.exitedAt) return false;
   if (profile && hb.profile && hb.profile !== profile) return false;
   if (!Number.isFinite(hb.heartbeatAt) || now - hb.heartbeatAt > staleMs) return false;
