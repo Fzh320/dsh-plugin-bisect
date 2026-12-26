@@ -441,7 +441,7 @@ export function renderSetupDialogHtml({
               '<circle cx="8" cy="8" r="7" fill="' + (launcher.exists ? '#059669' : '#0f172a') + '"/>' +
               '<path d="M5 8.2L7 10.2L11 6" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>' +
             '</svg>' +
-            '<span>dsh-plugin-bisect · v' + esc(state.version || '0.4.1') + '</span>' +
+            '<span>dsh-plugin-bisect · v' + esc(state.version || '0.4.2') + '</span>' +
           '</div>' +
           '<div class="topbar-right">' +
             '<span class="meta">127.0.0.1 · setup</span>' +
@@ -557,7 +557,7 @@ export async function startSetupUiServer({
   platform = process.platform,
   openBrowser = true,
   cliPath,
-  version = '0.4.1',
+  version = '0.4.2',
   getDoctorSummary,
   buildLauncherPreview = buildGuardLauncherSpec,
   onRestoreBackup,

@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-bisect",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Zero-dependency DSH crash guard with a bottom-left sidebar toggle, detached parallel watchdog, and checkbox plugin control.",
   "type": "module",
   "license": "MIT",
