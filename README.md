@@ -1,73 +1,75 @@
-# dsh-plugin-bisect
+# dsh-plugin-bisect (v0.4.1)
 
-> **Disable only the broken plugin when a DSH update crashes startup — keep your config and healthy plugins intact.**
+> **When a DSH update breaks a plugin and crashes startup, toggle Guard in the bottom-left sidebar, auto-bisect in isolation, and restart DSH with 1 click.**
 
-When a DSH update breaks a plugin and startup crashes, `dsh-plugin-bisect` automatically binary-searches and disables **only that 1 faulty plugin**, preserving the rest of your plugins and `cordis.patch.yml` settings. It also rescues profiles from DSH's `.bak-*` backups and supports one-command restore.
+`dsh-plugin-bisect` adds an opt-in **Guard** switch in DSH's bottom-left footer (`sidebar.footer.action`) backed by a detached plain-Node parallel watchdog (`--watch`). When a plugin crashes DSH or triggers a host reset, it binary-searches in `os.tmpdir()` isolation, shows a clean **checkbox list (`Running` / `Disabled` / `Protected`)** so you choose which plugins to disable, creates a timestamped backup, and lets you click **Restart DSH** to return to work immediately.
 
 [简体中文说明](./README.zh-CN.md) · [Upstream PR Proposal](./docs/UPSTREAM_PR_PROPOSAL.md)
 
-## Two Ways to Use It
+## Deployment Options
 
-1. **Install as a normal DSH plugin (`dsh-plugin-bisect`)**:
-   - Ships with `cordis.patch.yml` and `./plugin` (`apply(ctx, config)`).
-   - Never modifies DSH binaries or overwrites your original shortcut on load.
-   - Provides opt-in actions (`installLauncher`, `removeLauncher`, `createBackup`, `restoreBackup`, `getStatus`) so users can explicitly create a separate **DSH Guard** shortcut (`DSH Guard.cmd` / `DSH Guard.command` / `dsh-guard.desktop`).
-2. **Use directly from the command line (Node.js >= 18, zero runtime dependencies)**:
+### Scheme A (Recommended · Native Plugin Zero-Friction)
+
+1. **Install as a DSH plugin (`dsh-plugin-bisect`)**:
+   - Registers a **Guard (`守护: 关 / 开 / 异常`)** button in DSH's bottom-left sidebar list slot (`sidebar.footer.action`) with `options.id` compliance. Turns amber if enabled while the watchdog is not running; clicking attempts to restart it.
+   - Declares Cordis 4 server contract `inject = ['connection']`, serving `/api/dsh-bisect.status` & `/api/dsh-bisect.toggle`.
+2. **Parallel Watchdog**:
+   - When enabled, spawns a plain-Node session watchdog (`node bin/dsh-plugin-bisect.mjs --watch --pid <dshPid>`) with `ELECTRON_RUN_AS_NODE: '1'`.
+   - Cleans up old zombie watchers automatically when a new host session starts, and strips `ELECTRON_RUN_AS_NODE` whenever probing or relaunching the desktop app.
+3. **3-Layer Extreme-Case Protection & Multi-Culprit Isolation**:
+   - **Layer 1 (Direct crash-log suspects / pre-load fallback)**: Tests single or multiple plugins named in crash logs first and prunes false positives. For pre-load crashes while Guard was off, use Scheme B (`--setup` / `--guard`).
+   - **Layer 2 (Multi-culprit iterative bisect)**: When 2+ plugins fail simultaneously, verifies disabling culprit #1 and continues monotone prefix binary search in `os.tmpdir()` (up to `maxCulprits=8`), then prunes redundant disables for conflict pairs.
+   - **Layer 3 (Non-plugin crashes / manual fallback / write errors)**: Detects `baseline_failed` (still crashes with all third-party plugins disabled) without disabling healthy plugins; shows full manual checkboxes when no probe or direct suspect exists; surfaces permission/write errors cleanly.
+   - Live YAML diff updates immediately as you toggle checkboxes (`Running` / crimson `Disabled` / `Protected`). A timestamped backup is written when you click **Apply selection**, followed by 1-click **Restart DSH**.
+
+### Scheme B (Alternative · Standalone Desktop Launcher)
+
+If you prefer not to inject a footer button into DSH, or need pre-load crash protection while Guard was off:
+- Windows: double-click `DSH Guard Setup.cmd` (or run `npx dsh-plugin-bisect --setup`)
+- macOS: double-click `DSH Guard Setup.command`
+- Linux: run `npx dsh-plugin-bisect --setup` (or `--launcher-ui`)
+
+Creates a standalone desktop "DSH Guard" shortcut that wraps your existing DSH launcher without altering original app files.
+
+## CLI & Headless Tools (Zero Dependencies · Node.js >= 18)
 
 ```bash
-# 1. Create a separate opt-in guard shortcut on your Desktop (recommended)
-npx dsh-plugin-bisect --install-launcher --launch-cmd "dsh web"
+# Enable / disable the bottom-left Guard watchdog preference from CLI
+npx dsh-plugin-bisect --enable-guard
+npx dsh-plugin-bisect --disable-guard
 
-# 2. Safely remove only the guard shortcut created by this tool
-npx dsh-plugin-bisect --remove-launcher
+# Run session watchdog (pass --launch-cmd to enable 1-click Restart DSH and probe runner)
+npx dsh-plugin-bisect --watch --pid <dshPid> [--launch-cmd "<dsh-launch-command>"]
 
-# 3. Wrap DSH directly (autonomous detection: exit code, timeout, fatal logs, optional HTTP health probe)
+# Open standalone launcher setup wizard
+npx dsh-plugin-bisect --setup
+
+# Wrap a DSH command directly in autonomous guard mode
 npx dsh-plugin-bisect --guard --ui --health-url "http://127.0.0.1:3000/" --timeout-ms 15000 -- <your-dsh-launch-command>
 
-# 3b. Preview the local crash-recovery popup dialog directly (safe mock data, no files touched)
+# Preview the local recovery popup UI (including post-locate checkbox list, safe mock data)
 npx dsh-plugin-bisect --preview-ui
 
-# 3c. Run a read-only diagnostic check on profile, backups & recent crash logs
+# Read-only health check on profile, backups & recent crash logs
 npx dsh-plugin-bisect --doctor
 
-# 4. Rescue from DSH's sanitized cordis.patch.yml.bak-* backup
-npx dsh-plugin-bisect --check "<probe-command>" --from-bak
-
-# 5. Restore the latest timestamped backup
+# Restore the latest timestamped backup
 npx dsh-plugin-bisect --restore
 ```
 
-## Autonomous Detection Signals (Default)
+## Environment Variables
 
-No manual visual inspection is required for normal crash/boot/render failures:
-- **Process crash / non-zero exit code** or terminating crash signal.
-- **Startup hang / timeout** (`--timeout-ms`, default `15000`).
-- **Fatal log signatures even on exit code `0`** (`dsh desktop host exited with 1: ...`, `ERR_MODULE_NOT_FOUND`, `TypeError:`, `SyntaxError:`, `ReferenceError:`, `UnhandledPromiseRejection`, `Failed to load plugin`, `ChunkLoadError`, `Hydration failed`, `ErrorBoundary`), including live `electron-userdata/logs/crash-*-host.log` polling to abort hanging Electron crash dialogs immediately during bisect.
-- **Optional HTTP health probe** (`--health-url`, zero-dep built-in `fetch`): verifies HTTP `2xx`, non-empty HTML/body, and absence of fatal crash markers.
-
-Manual two-button inspection is strictly a **backup fallback** when autonomous checks cannot reproduce a visual glitch.
+- `DSH_PROFILE_DIR`: Top priority; points directly to the active profile directory.
+- `DSH_PROFILE`: Target profile name (e.g. `desktop`, `clean`, `web`).
+- `DSH_LAUNCH_CMD`: Executable command used to relaunch DSH or run probe tests.
+- `DSH_HOME`: Root DSH directory (defaults to `~/.dsh`).
 
 ## Safety Guarantees
 
-- **Opt-in only**: installing the plugin never auto-edits shortcuts or DSH startup files.
-- **Marker protection**: `--install-launcher` and `--remove-launcher` refuse to touch any unrelated file lacking the `dsh-plugin-bisect-launcher` marker.
-- **Isolated probing**: binary search runs inside temporary `os.tmpdir()` copies and never mutates your real `$DSH_HOME` while testing combinations.
-- **Automatic backup & core protection**: creates `cordis.patch.yml.bak-<timestamp>` before editing and never disables core entries (`@deepseek-ai/dsh-base`, `@deepseek-ai/dsh-web-app`, etc.).
-- **Lossless YAML edits & redacted issue reports**: preserves comments, CRLF/LF endings, overrides, and masks user paths / API keys.
-
-## Non-goals
-
-- Not a full plugin manager (no install, uninstall, marketplace search, or upgrade flow — DSH's built-in `dsh-plugin-manager` and community managers already cover that).
-- Not a static bundle auditor or dependency topology viewer.
-- Does not claim every DSH version's native reset clears all user settings; it targets recovery flows where `cordis.patch.yml` gets moved to `.bak-*` and reset to `[]`.
-
-## End-to-End Demo Checklist (Real DSH)
-
-1. Introduce a failing third-party plugin into a test profile.
-2. Trigger a startup crash under `dsh-plugin-bisect --guard -- <dsh cmd>`.
-3. Verify it isolates and disables only the failing plugin (keeping healthy plugins and overrides).
-4. Test `.bak-*` rescue (`--from-bak`) and byte-identical rollback (`--restore`).
-5. Record a short terminal/screen GIF + redacted Markdown report for the release notes.
+- **Opt-in only**: Guard stays OFF until you click the bottom-left button or run `--enable-guard`.
+- **User owns the final disable decision**: Locating a broken plugin shows checkboxes with adjacent **Running / Disabled** states so you can review or override before writing `cordis.patch.yml`.
+- **Isolated probing & core protection**: Binary search runs inside temporary `os.tmpdir()` copies, creates `cordis.patch.yml.bak-<timestamp>` before writing, and locks core entries (`@deepseek-ai/dsh-base`, `@deepseek-ai/dsh-web-app`, etc.).
+- **Lossless YAML & redacted reports**: Preserves comments, CRLF/LF endings, overrides, and masks local paths and API tokens.
 
 ## Development
 
@@ -78,3 +80,4 @@ npm test
 ## License
 
 MIT
+

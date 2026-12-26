@@ -1,0 +1,402 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { parseCordisPatch } from './patch-parser.mjs';
+
+const DEFAULT_CLI_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'bin',
+  'dsh-plugin-bisect.mjs',
+);
+
+const GUARD_CONFIG_FILENAME = 'bisect-guard.json';
+
+export function getGuardConfigPath(dshHome) {
+  return path.join(dshHome, GUARD_CONFIG_FILENAME);
+}
+
+export function readGuardConfig(dshHome) {
+  const filePath = getGuardConfigPath(dshHome);
+  if (!fs.existsSync(filePath)) {
+    return {
+      enabled: false,
+      profile: 'web',
+      watchPid: null,
+      targetPid: null,
+      updatedAt: null,
+    };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return {
+      enabled: Boolean(raw?.enabled),
+      profile: typeof raw?.profile === 'string' && raw.profile ? raw.profile : 'web',
+      watchPid: Number.isInteger(raw?.watchPid) && raw.watchPid > 0 ? raw.watchPid : null,
+      targetPid: Number.isInteger(raw?.targetPid) && raw.targetPid > 0 ? raw.targetPid : null,
+      updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : null,
+    };
+  } catch {
+    return {
+      enabled: false,
+      profile: 'web',
+      watchPid: null,
+      targetPid: null,
+      updatedAt: null,
+    };
+  }
+}
+
+export function writeGuardConfig(dshHome, patch = {}) {
+  const prev = readGuardConfig(dshHome);
+  const next = {
+    ...prev,
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  };
+  fs.mkdirSync(dshHome, { recursive: true });
+  fs.writeFileSync(getGuardConfigPath(dshHome), `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  return next;
+}
+
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function getWatchdogStatus(dshHome) {
+  const cfg = readGuardConfig(dshHome);
+  const running = Boolean(cfg.watchPid && isPidAlive(cfg.watchPid));
+  return {
+    enabled: cfg.enabled,
+    running,
+    watchPid: running ? cfg.watchPid : null,
+    targetPid: running ? cfg.targetPid : null,
+    profile: cfg.profile,
+    updatedAt: cfg.updatedAt,
+    configPath: getGuardConfigPath(dshHome),
+  };
+}
+
+/**
+ * Enables or disables the single-scheme bottom-left Guard preference.
+ * Disabling stops any running detached watchdog cleanly.
+ */
+export function setGuardEnabled(dshHome, enabled, { profile = 'web' } = {}) {
+  const prev = readGuardConfig(dshHome);
+  const nextEnabled = Boolean(enabled);
+  if (!nextEnabled && prev.watchPid && prev.watchPid !== process.pid && isPidAlive(prev.watchPid)) {
+    try {
+      process.kill(prev.watchPid, 'SIGTERM');
+    } catch {
+      // ignore if process exited in the meantime
+    }
+  }
+  const saved = writeGuardConfig(dshHome, {
+    enabled: nextEnabled,
+    profile: profile || prev.profile || 'web',
+    ...(nextEnabled ? {} : { watchPid: null, targetPid: null }),
+  });
+  return {
+    ...saved,
+    running: nextEnabled && Boolean(saved.watchPid && isPidAlive(saved.watchPid)),
+  };
+}
+
+export function resolveCrashLogDirs({ dshHome, cmdArgs = [], extraDirs = [] } = {}) {
+  const dirs = new Set();
+  const add = (dirPath) => {
+    if (dirPath && typeof dirPath === 'string') {
+      dirs.add(path.resolve(dirPath));
+    }
+  };
+
+  if (dshHome) {
+    add(path.join(dshHome, 'electron-userdata', 'logs'));
+    add(path.join(dshHome, 'logs'));
+    const parent = path.dirname(path.resolve(dshHome));
+    if (parent && parent !== path.resolve(dshHome)) {
+      add(path.join(parent, 'electron-userdata', 'logs'));
+    }
+  }
+
+  if (Array.isArray(cmdArgs) && cmdArgs.length > 0 && cmdArgs[0]) {
+    const exe = String(cmdArgs[0]);
+    if (/[\\/]/.test(exe) || fs.existsSync(exe)) {
+      const exeDir = path.dirname(path.resolve(exe));
+      add(path.join(exeDir, 'electron-userdata', 'logs'));
+      add(path.join(exeDir, 'logs'));
+    }
+  }
+
+  if (process.env.DSH_ELECTRON_USERDATA) {
+    add(path.join(process.env.DSH_ELECTRON_USERDATA, 'logs'));
+  }
+  if (process.env.APPDATA) {
+    add(path.join(process.env.APPDATA, 'DeepSeek Harness', 'logs'));
+  }
+  if (process.env.LOCALAPPDATA) {
+    add(path.join(process.env.LOCALAPPDATA, 'DeepSeek Harness', 'logs'));
+  }
+
+  for (const extra of extraDirs || []) {
+    add(extra);
+  }
+  return Array.from(dirs);
+}
+
+/**
+ * Spawns a plain-text Node.js detached watchdog tied to `targetPid`.
+ * Uses `process.execPath` directly (no unsigned .exe, no cmd/powershell, no Registry edits).
+ */
+export function spawnWatchdogSidecar({
+  dshHome,
+  profile = 'web',
+  targetPid = process.pid,
+  lang = 'zh',
+  nodeBin = process.execPath,
+  cliPath = DEFAULT_CLI_PATH,
+  launchCmd = '',
+  forceEnable = false,
+  spawnFn = spawn,
+} = {}) {
+  let cfg = readGuardConfig(dshHome);
+  if (forceEnable && !cfg.enabled) {
+    cfg = writeGuardConfig(dshHome, { enabled: true, profile });
+  }
+  if (!cfg.enabled) {
+    return { spawned: false, reason: 'disabled' };
+  }
+
+  // Prevent zombie watchers accumulation: cleanly terminate previous watcher if host changed
+  if (cfg.watchPid && isPidAlive(cfg.watchPid)) {
+    if (cfg.targetPid === targetPid && targetPid > 0) {
+      return { spawned: false, reason: 'already_running', watchPid: cfg.watchPid };
+    }
+    try {
+      process.kill(cfg.watchPid, 'SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+
+  const args = [
+    cliPath,
+    '--watch',
+    '--pid',
+    String(targetPid),
+    '--dsh-home',
+    dshHome,
+    '--profile',
+    profile || cfg.profile || 'web',
+    '--lang',
+    lang || 'zh',
+  ];
+  if (launchCmd) {
+    args.push('--launch-cmd', launchCmd);
+  }
+
+  const child = spawnFn(nodeBin, args, {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      DSH_HOME: dshHome,
+    },
+  });
+  if (typeof child.unref === 'function') {
+    child.unref();
+  }
+
+  writeGuardConfig(dshHome, {
+    enabled: true,
+    profile: profile || cfg.profile || 'web',
+    watchPid: child.pid || null,
+    targetPid,
+  });
+
+  return {
+    spawned: true,
+    watchPid: child.pid || null,
+    targetPid,
+  };
+}
+
+export function listHostCrashLogFiles({ dshHome, cmdArgs = [], extraDirs = [] } = {}) {
+  const dirs = resolveCrashLogDirs({ dshHome, cmdArgs, extraDirs });
+  const files = [];
+  const seen = new Set();
+  for (const dir of dirs) {
+    if (!fs.existsSync(dir)) continue;
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (!/^crash-.*host\.log$/i.test(name) && !/host\.log$/i.test(name)) continue;
+        const full = path.join(dir, name);
+        if (seen.has(full)) continue;
+        seen.add(full);
+        const stat = fs.statSync(full);
+        files.push({ filePath: full, mtimeMs: stat.mtimeMs });
+      }
+    } catch {
+      // ignore permission errors
+    }
+  }
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return files;
+}
+
+function hasRecentBackup(profileDir, sinceMs) {
+  if (!fs.existsSync(profileDir)) return null;
+  try {
+    const matches = fs
+      .readdirSync(profileDir)
+      .filter((name) => name.startsWith('cordis.patch.yml.bak-'))
+      .map((name) => {
+        const fullPath = path.join(profileDir, name);
+        const stat = fs.statSync(fullPath);
+        return { name, fullPath, mtimeMs: stat.mtimeMs };
+      })
+      .filter((item) => item.mtimeMs >= sinceMs - 2000)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return matches[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Parallel session-bound watchdog loop.
+ * Monitors DSH host PID, new host crash logs, and accidental profile resets.
+ * Automatically exits within `cleanExitGraceMs` if DSH closes normally.
+ */
+export async function runWatchdogLoop({
+  dshHome,
+  profile = 'web',
+  cmdArgs = [],
+  targetPid = 0,
+  pollIntervalMs = 800,
+  cleanExitGraceMs = 1500,
+  maxIterations = Infinity,
+  isAlive = isPidAlive,
+  sleep = defaultSleep,
+  now = () => Date.now(),
+  onCrashDetected,
+} = {}) {
+  const startedAt = now();
+  const profileDir = path.join(dshHome, 'profiles', profile);
+  const patchPath = path.join(profileDir, 'cordis.patch.yml');
+
+  const effectiveTargetPid =
+    Number.isInteger(targetPid) && targetPid > 0
+      ? targetPid
+      : (Number.isInteger(process.ppid) && process.ppid > 1 ? process.ppid : 0);
+
+  const initialCrashMap = new Map(
+    listHostCrashLogFiles({ dshHome, cmdArgs }).map((f) => [f.filePath, f.mtimeMs]),
+  );
+  const initialHadPlugins = (() => {
+    if (!fs.existsSync(patchPath)) return false;
+    try {
+      const parsed = parseCordisPatch(fs.readFileSync(patchPath, 'utf8'));
+      return parsed.activePlugins.length > 0;
+    } catch {
+      return false;
+    }
+  })();
+
+  const detectCrashSignals = () => {
+    const logs = listHostCrashLogFiles({ dshHome, cmdArgs });
+    for (const item of logs) {
+      const prevMtime = initialCrashMap.get(item.filePath);
+      if (prevMtime === undefined || item.mtimeMs > prevMtime) {
+        if (item.mtimeMs >= startedAt - 2000) {
+          return {
+            crashed: true,
+            reason: 'host_crash_log',
+            crashLogPath: item.filePath,
+            usedBackup: false,
+          };
+        }
+      }
+    }
+
+    if (initialHadPlugins && fs.existsSync(patchPath)) {
+      try {
+        const parsed = parseCordisPatch(fs.readFileSync(patchPath, 'utf8'));
+        const recentBak = hasRecentBackup(profileDir, startedAt);
+        if (parsed.isSanitizedEmpty && recentBak) {
+          return {
+            crashed: true,
+            reason: 'sanitized_reset',
+            crashLogPath: '',
+            usedBackup: true,
+            backupPath: recentBak.fullPath,
+          };
+        }
+      } catch {
+        // ignore read race
+      }
+    }
+    return null;
+  };
+
+  let iterations = 0;
+  while (iterations < maxIterations) {
+    iterations += 1;
+    const cfg = readGuardConfig(dshHome);
+    if (!cfg.enabled) {
+      return { reason: 'guard_disabled' };
+    }
+
+    // Clean exit if superseded by a newer watchdog process
+    if (cfg.watchPid && cfg.watchPid !== process.pid && isAlive(cfg.watchPid)) {
+      return { reason: 'superseded' };
+    }
+
+    const crash = detectCrashSignals();
+    if (crash) {
+      if (typeof onCrashDetected === 'function') {
+        await onCrashDetected(crash);
+      }
+      return { ...crash };
+    }
+
+    if (effectiveTargetPid > 0 && !isAlive(effectiveTargetPid)) {
+      if (cleanExitGraceMs > 0) {
+        await sleep(cleanExitGraceMs);
+      }
+      const lateCrash = detectCrashSignals();
+      if (lateCrash) {
+        if (typeof onCrashDetected === 'function') {
+          await onCrashDetected(lateCrash);
+        }
+        return { ...lateCrash };
+      }
+      const latestCfg = readGuardConfig(dshHome);
+      if (latestCfg.watchPid === process.pid) {
+        writeGuardConfig(dshHome, { watchPid: null, targetPid: null });
+      }
+      return { reason: 'clean_exit' };
+    }
+
+    if (effectiveTargetPid <= 0) {
+      return { reason: 'no_target_pid' };
+    }
+
+    await sleep(pollIntervalMs);
+  }
+
+  return { reason: 'max_iterations' };
+}

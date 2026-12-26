@@ -25,6 +25,7 @@ export {
   buildGuardLauncherSpec,
   createGuardLauncher,
   detectDesktopDir,
+  detectDshLaunchCandidates,
   getGuardLauncherStatus,
   removeGuardLauncher,
 } from './launcher.mjs';
@@ -42,3 +43,29 @@ export {
   renderRecoveryDialogHtml,
   startRecoveryUiServer,
 } from './recovery-ui.mjs';
+
+export {
+  renderSetupDialogHtml,
+  startSetupUiServer,
+} from './setup-ui.mjs';
+
+export {
+  getGuardConfigPath,
+  getWatchdogStatus,
+  isPidAlive,
+  listHostCrashLogFiles,
+  readGuardConfig,
+  resolveCrashLogDirs,
+  runWatchdogLoop,
+  setGuardEnabled,
+  spawnWatchdogSidecar,
+  writeGuardConfig,
+} from './watchdog.mjs';
+
+export {
+  apply,
+  createPluginActions,
+  inject,
+  name,
+} from './plugin.mjs';
+

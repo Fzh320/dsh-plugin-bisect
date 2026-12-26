@@ -1,8 +1,22 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const LAUNCHER_MARKER = 'dsh-plugin-bisect-launcher';
+const DEFAULT_CLI_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'bin',
+  'dsh-plugin-bisect.mjs',
+);
+
+function joinDirAndFile(dir, file) {
+  const s = String(dir || '');
+  return /^[A-Za-z]:[\\/]/.test(s) || s.includes('\\')
+    ? path.win32.join(s, file)
+    : path.posix.join(s, file);
+}
 
 function escapePosixArg(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
@@ -17,9 +31,22 @@ function escapeDesktopExecArg(value) {
   return `"${escaped}"`;
 }
 
-function splitCommandString(commandStr) {
+export function splitCommandString(commandStr) {
   const input = String(commandStr || '').trim();
   if (!input) return ['dsh'];
+
+  // Preserve unquoted Windows/macOS executable paths with spaces (e.g. E:\Program Files\DeepSeek Harness.exe)
+  if (!input.startsWith('"') && !input.startsWith("'")) {
+    if (fs.existsSync(input)) {
+      return [input];
+    }
+    const exeMatch = /^((?:[A-Za-z]:[\\/]|\/)[^\n"']*?\.(?:exe|cmd|bat|com))(?:\s+(.*))?$/i.exec(input);
+    if (exeMatch) {
+      const rest = exeMatch[2] ? splitCommandString(exeMatch[2]) : [];
+      return [exeMatch[1], ...rest];
+    }
+  }
+
   const tokens = [];
   let current = '';
   let quote = '';
@@ -71,6 +98,67 @@ export function detectDesktopDir({
 }
 
 /**
+ * Safely scans common DSH desktop / CLI paths on disk so the setup UI can offer
+ * one-click path fill without touching or modifying any installation files.
+ */
+export function detectDshLaunchCandidates({
+  platform = process.platform,
+  dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh'),
+  cwd = process.cwd(),
+} = {}) {
+  const candidates = [];
+  const seen = new Set();
+  const pushCandidate = (cmd, labelZh, labelEn, exists = false) => {
+    const clean = String(cmd || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    candidates.push({ cmd: clean, labelZh, labelEn, exists });
+  };
+
+  if (process.env.DSH_LAUNCH_CMD) {
+    pushCandidate(process.env.DSH_LAUNCH_CMD, '环境变量 DSH_LAUNCH_CMD', 'Env DSH_LAUNCH_CMD', true);
+  }
+
+  const probePaths = [];
+  const homeParent = dshHome ? path.dirname(path.resolve(dshHome)) : '';
+
+  if (platform === 'win32') {
+    if (homeParent) probePaths.push(path.join(homeParent, 'DeepSeek Harness.exe'));
+    if (cwd) probePaths.push(path.join(cwd, 'DeepSeek Harness.exe'));
+    if (process.env.LOCALAPPDATA) {
+      probePaths.push(
+        path.join(process.env.LOCALAPPDATA, 'Programs', 'deepseek-harness', 'DeepSeek Harness.exe'),
+        path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe'),
+      );
+    }
+    if (process.env.ProgramFiles) {
+      probePaths.push(path.join(process.env.ProgramFiles, 'DeepSeek Harness', 'DeepSeek Harness.exe'));
+    }
+  } else if (platform === 'darwin') {
+    probePaths.push(
+      '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+      path.join(os.homedir(), 'Applications', 'DeepSeek Harness.app', 'Contents', 'MacOS', 'DeepSeek Harness'),
+    );
+  } else {
+    if (homeParent) probePaths.push(path.join(homeParent, 'deepseek-harness'));
+    probePaths.push('/usr/local/bin/dsh', '/opt/DeepSeek Harness/deepseek-harness');
+  }
+
+  for (const fullPath of probePaths) {
+    try {
+      if (fs.existsSync(fullPath)) {
+        pushCandidate(fullPath, '本机已检测到桌面客户端', 'Detected desktop binary', true);
+      }
+    } catch {
+      // ignore permission errors
+    }
+  }
+
+  pushCandidate('dsh web', '默认 Web 模式启动命令', 'Default Web launch command', false);
+  return candidates;
+}
+
+/**
  * Generates a standalone opt-in guard launcher specification.
  * Never modifies DSH binaries or overwrites the user's original shortcuts.
  */
@@ -81,7 +169,7 @@ export function buildGuardLauncherSpec({
   profile = 'web',
   launchCmd = 'dsh',
   nodeBin = process.execPath || 'node',
-  cliPath = 'npx dsh-plugin-bisect',
+  cliPath = DEFAULT_CLI_PATH,
   useDirectCli = true,
   useUi = true,
   lang = 'zh',
@@ -113,7 +201,7 @@ export function buildGuardLauncherSpec({
     return {
       platform: 'win32',
       fileName,
-      filePath: path.win32.join(resolvedOutDir, fileName),
+      filePath: joinDirAndFile(resolvedOutDir, fileName),
       executable: false,
       contents: lines.join('\r\n'),
       marker: LAUNCHER_MARKER,
@@ -142,7 +230,7 @@ export function buildGuardLauncherSpec({
     return {
       platform: 'darwin',
       fileName,
-      filePath: path.posix.join(resolvedOutDir, fileName),
+      filePath: joinDirAndFile(resolvedOutDir, fileName),
       executable: true,
       contents: lines.join('\n'),
       marker: LAUNCHER_MARKER,
@@ -173,7 +261,7 @@ export function buildGuardLauncherSpec({
   return {
     platform: 'linux',
     fileName,
-    filePath: path.posix.join(resolvedOutDir, fileName),
+    filePath: joinDirAndFile(resolvedOutDir, fileName),
     executable: true,
     contents: lines.join('\n'),
     marker: LAUNCHER_MARKER,

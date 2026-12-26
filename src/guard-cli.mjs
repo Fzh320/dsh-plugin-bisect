@@ -17,7 +17,14 @@ import {
   normalizeSpawnInvocation,
   runAutoProbeProcess,
 } from './anomaly-detector.mjs';
-import { createGuardLauncher, getGuardLauncherStatus, removeGuardLauncher } from './launcher.mjs';
+import {
+  buildGuardLauncherSpec,
+  createGuardLauncher,
+  detectDshLaunchCandidates,
+  getGuardLauncherStatus,
+  removeGuardLauncher,
+  splitCommandString,
+} from './launcher.mjs';
 import {
   isSelfBisectPlugin,
   mergeProfilePlugins,
@@ -26,6 +33,13 @@ import {
   summarizePatchDiff,
 } from './patch-parser.mjs';
 import { startRecoveryUiServer } from './recovery-ui.mjs';
+import { startSetupUiServer } from './setup-ui.mjs';
+import {
+  getWatchdogStatus,
+  resolveCrashLogDirs,
+  runWatchdogLoop,
+  setGuardEnabled,
+} from './watchdog.mjs';
 
 function buildDiffPreview(originalYaml, patchedYaml) {
   const origLines = String(originalYaml || '').split(/\r?\n/);
@@ -191,11 +205,26 @@ function formatTimestamp(date = new Date()) {
 }
 
 export function detectDshProfile({ dshHome, profile } = {}) {
+  const envProfileDir = process.env.DSH_PROFILE_DIR ? path.resolve(process.env.DSH_PROFILE_DIR) : '';
+  if (envProfileDir && fs.existsSync(envProfileDir)) {
+    const parent = path.dirname(envProfileDir);
+    const resolvedHome =
+      dshHome ||
+      (path.basename(parent) === 'profiles' ? path.dirname(parent) : path.join(os.homedir(), '.dsh'));
+    const resolvedProfile = profile || path.basename(envProfileDir);
+    return {
+      dshHome: resolvedHome,
+      profile: resolvedProfile,
+      profileDir: envProfileDir,
+      patchPath: path.join(envProfileDir, PATCH_FILENAME),
+    };
+  }
+
   const resolvedHome =
     dshHome || process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
   const profilesRoot = path.join(resolvedHome, 'profiles');
 
-  let resolvedProfile = profile || '';
+  let resolvedProfile = profile || (process.env.DSH_PROFILE ? process.env.DSH_PROFILE.trim() : '');
   if (!resolvedProfile && fs.existsSync(profilesRoot)) {
     const candidates = fs
       .readdirSync(profilesRoot, { withFileTypes: true })
@@ -287,47 +316,7 @@ function copyDirSyncRecursive(srcDir, destDir) {
   }
 }
 
-export function resolveCrashLogDirs({ dshHome, cmdArgs = [], extraDirs = [] } = {}) {
-  const dirs = new Set();
-  const add = (dirPath) => {
-    if (dirPath && typeof dirPath === 'string') {
-      dirs.add(path.resolve(dirPath));
-    }
-  };
-
-  if (dshHome) {
-    add(path.join(dshHome, 'electron-userdata', 'logs'));
-    add(path.join(dshHome, 'logs'));
-    const parent = path.dirname(path.resolve(dshHome));
-    if (parent && parent !== path.resolve(dshHome)) {
-      add(path.join(parent, 'electron-userdata', 'logs'));
-    }
-  }
-
-  if (Array.isArray(cmdArgs) && cmdArgs.length > 0 && cmdArgs[0]) {
-    const exe = String(cmdArgs[0]);
-    if (/[\\/]/.test(exe) || fs.existsSync(exe)) {
-      const exeDir = path.dirname(path.resolve(exe));
-      add(path.join(exeDir, 'electron-userdata', 'logs'));
-      add(path.join(exeDir, 'logs'));
-    }
-  }
-
-  if (process.env.DSH_ELECTRON_USERDATA) {
-    add(path.join(process.env.DSH_ELECTRON_USERDATA, 'logs'));
-  }
-  if (process.env.APPDATA) {
-    add(path.join(process.env.APPDATA, 'DeepSeek Harness', 'logs'));
-  }
-  if (process.env.LOCALAPPDATA) {
-    add(path.join(process.env.LOCALAPPDATA, 'DeepSeek Harness', 'logs'));
-  }
-
-  for (const extra of extraDirs || []) {
-    add(extra);
-  }
-  return Array.from(dirs);
-}
+export { resolveCrashLogDirs };
 
 export function readRecentHostCrashLog({
   dshHome,
@@ -549,90 +538,143 @@ export async function runAutoBisect({
   runner,
   errorLog = '',
   bundlePlugins = [],
+  maxCulprits = 8,
   onStep,
 }) {
   const preflight = runPreflight(yaml, errorLog, { extraPlugins: bundlePlugins });
   const mergedEntries = mergeProfilePlugins(preflight.parsed.entries, bundlePlugins);
   const active = mergedEntries.filter((p) => !p.disabled && !isSelfBisectPlugin(p));
+  const testable = active.filter((p) => !p.protected);
+  const testableById = new Map(testable.map((p) => [p.id, p]));
 
-  // Fast path: if the startup log explicitly names a single plugin in the patch or bundle,
-  // verify disabling just that one first before falling back to full bisect.
-  if (preflight.directSuspectIds.length === 1) {
-    const suspectId = preflight.directSuspectIds[0];
-    const suspectEntry = active.find((p) => p.id === suspectId);
-    if (suspectEntry && !suspectEntry.protected) {
-      const candidateYaml = setDisabledPluginsInYaml(yaml, [suspectId]);
-      const probe = await runner({
-        yaml: candidateYaml,
-        disabledIds: [suspectId],
-        enabledIds: active.filter((p) => p.id !== suspectId).map((p) => p.id),
-        stepNumber: 1,
-        fastPath: true,
+  const emitStep = (stepInfo) => {
+    if (onStep) onStep(stepInfo);
+  };
+
+  const makeFoundResult = (culpritEntries, history) => {
+    const uniqueEntries = [];
+    const seen = new Set();
+    for (const entry of culpritEntries) {
+      if (entry && !seen.has(entry.id)) {
+        seen.add(entry.id);
+        uniqueEntries.push(entry);
+      }
+    }
+    const culpritIds = uniqueEntries.map((e) => e.id);
+    const patchedYaml = setDisabledPluginsInYaml(yaml, culpritIds);
+    return {
+      outcome: 'found',
+      culprit: uniqueEntries[0] || null,
+      culprits: uniqueEntries,
+      culpritIds,
+      patchedYaml,
+      totalPlugins: active.length,
+      preservedCount: Math.max(0, active.length - culpritIds.length),
+      history,
+      diff: summarizePatchDiff(yaml, patchedYaml),
+      preflight,
+    };
+  };
+
+  const pruneRedundant = async (confirmedIds, history) => {
+    if (confirmedIds.length <= 1) return confirmedIds;
+    let kept = [...confirmedIds];
+    for (const candidateId of [...confirmedIds]) {
+      const trial = kept.filter((id) => id !== candidateId);
+      const trialYaml = setDisabledPluginsInYaml(yaml, trial);
+      const trialProbe = await runner({
+        yaml: trialYaml,
+        disabledIds: trial,
+        enabledIds: active.filter((p) => !trial.includes(p.id)).map((p) => p.id),
+        stepNumber: history.length + 1,
+        pruneCheck: true,
       });
-      if (onStep) {
-        onStep({
-          stepNumber: 1,
-          maxSteps: probe.ok ? 1 : maxStepsFor(active.length),
-          enabledCount: Math.max(0, active.length - 1),
-          disabledCount: 1,
-          ok: probe.ok,
-          reasons: probe.reasons || [],
-          summary: probe.summary || '',
-          fastPath: true,
-        });
+      history.push({
+        step: history.length + 1,
+        verdict: trialProbe.ok ? 'prune_drop' : 'prune_keep',
+        testedEnabledIds: active.filter((p) => !trial.includes(p.id)).map((p) => p.id),
+        testedDisabledIds: trial,
+        remainingCount: kept.length,
+      });
+      if (trialProbe.ok) {
+        kept = trial;
       }
-      if (probe.ok) {
-        return {
-          outcome: 'found',
-          culprit: suspectEntry,
-          patchedYaml: candidateYaml,
-          totalPlugins: active.length,
-          preservedCount: active.length - 1,
-          history: [
-            {
-              step: 1,
-              verdict: 'fast_path',
-              testedEnabledIds: active.filter((p) => p.id !== suspectId).map((p) => p.id),
-              testedDisabledIds: [suspectId],
-              remainingCount: 1,
-            },
-          ],
-          diff: summarizePatchDiff(yaml, candidateYaml),
-          preflight,
-        };
-      }
+    }
+    return kept;
+  };
+
+  // Layer 1: Fast path for single OR multiple direct suspects named in crash logs
+  const directSuspects = preflight.directSuspectIds
+    .filter((id) => testableById.has(id));
+  if (directSuspects.length >= 1) {
+    const candidateYaml = setDisabledPluginsInYaml(yaml, directSuspects);
+    const probe = await runner({
+      yaml: candidateYaml,
+      disabledIds: directSuspects,
+      enabledIds: active.filter((p) => !directSuspects.includes(p.id)).map((p) => p.id),
+      stepNumber: 1,
+      fastPath: true,
+    });
+    emitStep({
+      stepNumber: 1,
+      maxSteps: probe.ok ? 1 : maxStepsFor(active.length),
+      enabledCount: Math.max(0, active.length - directSuspects.length),
+      disabledCount: directSuspects.length,
+      ok: probe.ok,
+      reasons: probe.reasons || [],
+      summary: probe.summary || '',
+      fastPath: true,
+    });
+    if (probe.ok) {
+      const history = [
+        {
+          step: 1,
+          verdict: 'fast_path',
+          testedEnabledIds: active.filter((p) => !directSuspects.includes(p.id)).map((p) => p.id),
+          testedDisabledIds: directSuspects,
+          remainingCount: directSuspects.length,
+        },
+      ];
+      const minimalIds = await pruneRedundant(directSuspects, history);
+      return makeFoundResult(
+        minimalIds.map((id) => testableById.get(id)).filter(Boolean),
+        history,
+      );
     }
   }
 
+  // Standard single-pass binary search (logarithmic fast path for 1 broken plugin)
   let session = createBisectSession(active);
+  let verifyFirstCulpritFailed = false;
+  let initialConfirmed = [];
+  let combinedHistory = [];
 
   if (session.status === 'done' && session.outcome === 'found' && session.culprit) {
-    const candidateYaml = setDisabledPluginsInYaml(yaml, [session.culprit.id]);
-    return {
-      outcome: 'found',
-      culprit: session.culprit,
-      patchedYaml: candidateYaml,
-      totalPlugins: active.length,
-      preservedCount: Math.max(0, active.length - 1),
-      history: session.history,
-      diff: summarizePatchDiff(yaml, candidateYaml),
-      preflight,
-    };
-  }
-
-  while (session.status === 'running') {
-    // We disable the second half; if startup still fails, the culprit is in the enabled half.
-    const testYaml = setDisabledPluginsInYaml(yaml, session.disabledIds);
-    const probe = await runner({
-      yaml: testYaml,
-      disabledIds: session.disabledIds,
-      enabledIds: session.enabledIds,
-      stepNumber: session.stepNumber,
-      maxSteps: session.maxSteps,
+    const candidateIds = [session.culprit.id];
+    const checkProbe = await runner({
+      yaml: setDisabledPluginsInYaml(yaml, candidateIds),
+      disabledIds: candidateIds,
+      enabledIds: active.filter((p) => !candidateIds.includes(p.id)).map((p) => p.id),
+      stepNumber: 1,
+      verify: true,
     });
+    if (checkProbe.ok) {
+      return makeFoundResult([session.culprit], session.history);
+    }
+    verifyFirstCulpritFailed = true;
+    initialConfirmed = [session.culprit.id];
+  } else {
+    while (session.status === 'running') {
+      const testYaml = setDisabledPluginsInYaml(yaml, session.disabledIds);
+      const probe = await runner({
+        yaml: testYaml,
+        disabledIds: session.disabledIds,
+        enabledIds: session.enabledIds,
+        stepNumber: session.stepNumber,
+        maxSteps: session.maxSteps,
+      });
 
-    if (onStep) {
-      onStep({
+      emitStep({
         stepNumber: session.stepNumber,
         maxSteps: session.maxSteps,
         enabledCount: session.enabledIds.length,
@@ -641,32 +683,164 @@ export async function runAutoBisect({
         reasons: probe.reasons || [],
         summary: probe.summary || '',
       });
+
+      session = probe.ok ? answerGood(session) : answerBad(session);
     }
 
-    session = probe.ok ? answerGood(session) : answerBad(session);
+    combinedHistory = [...session.history];
+    if (session.outcome === 'found' && session.culprit) {
+      // Verify disabling this single culprit actually fixes startup (catches 2+ broken plugins)
+      const singleId = [session.culprit.id];
+      const verifyProbe = await runner({
+        yaml: setDisabledPluginsInYaml(yaml, singleId),
+        disabledIds: singleId,
+        enabledIds: active.filter((p) => p.id !== session.culprit.id).map((p) => p.id),
+        stepNumber: combinedHistory.length + 1,
+        verify: true,
+      });
+      if (verifyProbe.ok) {
+        return makeFoundResult([session.culprit], combinedHistory);
+      }
+      verifyFirstCulpritFailed = true;
+      initialConfirmed = [session.culprit.id];
+    }
   }
 
-  if (session.outcome === 'found' && session.culprit) {
-    const patchedYaml = setDisabledPluginsInYaml(yaml, [session.culprit.id]);
-    return {
-      outcome: 'found',
-      culprit: session.culprit,
-      patchedYaml,
-      totalPlugins: active.length,
-      preservedCount: Math.max(0, active.length - 1),
-      history: session.history,
-      diff: summarizePatchDiff(yaml, patchedYaml),
-      preflight,
-    };
+  // Layer 3 check: test clean baseline with ALL testable third-party plugins disabled
+  const allTestableIds = testable.map((p) => p.id);
+  if (allTestableIds.length > 0) {
+    const baselineProbe = await runner({
+      yaml: setDisabledPluginsInYaml(yaml, allTestableIds),
+      disabledIds: allTestableIds,
+      enabledIds: active.filter((p) => p.protected).map((p) => p.id),
+      stepNumber: combinedHistory.length + 1,
+      baselineCheck: true,
+    });
+    emitStep({
+      stepNumber: combinedHistory.length + 1,
+      maxSteps: combinedHistory.length + 1,
+      enabledCount: active.filter((p) => p.protected).length,
+      disabledCount: allTestableIds.length,
+      ok: baselineProbe.ok,
+      reasons: baselineProbe.reasons || [],
+      summary: baselineProbe.summary || '',
+      baselineCheck: true,
+    });
+    combinedHistory.push({
+      step: combinedHistory.length + 1,
+      verdict: baselineProbe.ok ? 'baseline_ok' : 'baseline_failed',
+      testedEnabledIds: active.filter((p) => p.protected).map((p) => p.id),
+      testedDisabledIds: allTestableIds,
+      remainingCount: 0,
+    });
+    if (!baselineProbe.ok) {
+      return {
+        outcome: 'baseline_failed',
+        culprit: null,
+        culprits: [],
+        culpritIds: [],
+        patchedYaml: yaml,
+        totalPlugins: active.length,
+        preservedCount: active.length,
+        history: combinedHistory,
+        diff: [],
+        preflight,
+      };
+    }
+
+    // Layer 2: Multi-culprit iterative monotone prefix search
+    // Finds every independently broken plugin (2, 3, ... up to maxCulprits)
+    const confirmedIds = verifyFirstCulpritFailed ? [...initialConfirmed] : [];
+    let remainingIds = allTestableIds.filter((id) => !confirmedIds.includes(id));
+
+    while (remainingIds.length > 0 && confirmedIds.length < maxCulprits) {
+      // Binary search for the smallest prefix of remainingIds that fails
+      let lo = 0;
+      let hi = remainingIds.length - 1;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        const keepPrefix = remainingIds.slice(0, mid + 1);
+        const disableList = [...confirmedIds, ...remainingIds.slice(mid + 1)];
+        const stepNum = combinedHistory.length + 1;
+        const probe = await runner({
+          yaml: setDisabledPluginsInYaml(yaml, disableList),
+          disabledIds: disableList,
+          enabledIds: [...active.filter((p) => p.protected).map((p) => p.id), ...keepPrefix],
+          stepNumber: stepNum,
+          multiPass: true,
+        });
+        emitStep({
+          stepNumber: stepNum,
+          maxSteps: stepNum + Math.ceil(Math.log2(Math.max(2, hi - lo + 1))),
+          enabledCount: active.filter((p) => p.protected).length + keepPrefix.length,
+          disabledCount: disableList.length,
+          ok: probe.ok,
+          reasons: probe.reasons || [],
+          summary: probe.summary || '',
+          multiPass: true,
+        });
+        combinedHistory.push({
+          step: stepNum,
+          verdict: probe.ok ? 'good' : 'bad',
+          testedEnabledIds: keepPrefix,
+          testedDisabledIds: disableList,
+          remainingCount: hi - lo + 1,
+        });
+        if (probe.ok) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+
+      const foundId = remainingIds[lo];
+      if (!foundId) break;
+      confirmedIds.push(foundId);
+      remainingIds = remainingIds.filter((id) => id !== foundId);
+
+      // Re-test with all confirmed culprits disabled; stop once startup passes
+      const verifyStep = combinedHistory.length + 1;
+      const retest = await runner({
+        yaml: setDisabledPluginsInYaml(yaml, confirmedIds),
+        disabledIds: confirmedIds,
+        enabledIds: active.filter((p) => !confirmedIds.includes(p.id)).map((p) => p.id),
+        stepNumber: verifyStep,
+        multiVerify: true,
+      });
+      combinedHistory.push({
+        step: verifyStep,
+        verdict: retest.ok ? 'multi_resolved' : 'multi_continue',
+        testedEnabledIds: remainingIds,
+        testedDisabledIds: [...confirmedIds],
+        remainingCount: remainingIds.length,
+      });
+      if (retest.ok) {
+        const minimalIds = await pruneRedundant(confirmedIds, combinedHistory);
+        return makeFoundResult(
+          minimalIds.map((id) => testableById.get(id)).filter(Boolean),
+          combinedHistory,
+        );
+      }
+    }
+
+    if (confirmedIds.length > 0) {
+      const minimalIds = await pruneRedundant(confirmedIds, combinedHistory);
+      return makeFoundResult(
+        minimalIds.map((id) => testableById.get(id)).filter(Boolean),
+        combinedHistory,
+      );
+    }
   }
 
   return {
     outcome: session.outcome || 'no_culprit',
     culprit: null,
+    culprits: [],
+    culpritIds: [],
     patchedYaml: yaml,
     totalPlugins: active.length,
     preservedCount: active.length,
-    history: session.history,
+    history: combinedHistory,
     diff: [],
     preflight,
   };
@@ -864,8 +1038,22 @@ export async function runGuardMode({
       profileDir: target.profileDir,
     });
 
+    const buildUiPlugins = (yamlText, disableSet) => {
+      const parsed = parseCordisPatch(yamlText || '');
+      const merged = mergeProfilePlugins(parsed.entries, bundlePlugins);
+      return merged
+        .filter((p) => !isSelfBisectPlugin(p))
+        .map((p) => ({
+          id: p.id,
+          name: p.name || p.id,
+          protected: Boolean(p.protected),
+          disabled: p.protected ? false : disableSet.has(p.id),
+        }));
+    };
+
     if (!json && useUi) {
       const errorLog = initialErrorLog;
+      let savedBackupPath = '';
       const ui = await startRecoveryUiServer({
         lang,
         sourceLabel: source.sourceLabel,
@@ -883,17 +1071,45 @@ export async function runGuardMode({
             errorLog,
             onStep,
           });
+          if (result.outcome === 'baseline_failed') {
+            return {
+              baselineFailed: true,
+              culprit: null,
+              culprits: [],
+              report: buildIssueReport({
+                culprit: null,
+                totalPlugins: result.totalPlugins,
+                preservedCount: result.totalPlugins,
+                history: result.history,
+                errorLog,
+                sourceLabel: source.sourceLabel,
+                lang,
+              }),
+            };
+          }
           if (result.outcome !== 'found' || !result.culprit) {
-            return { culprit: null };
+            return {
+              culprit: null,
+              culprits: [],
+              preservedCount: result.totalPlugins,
+              totalPlugins: result.totalPlugins,
+              plugins: buildUiPlugins(source.yaml, new Set()),
+              report: buildIssueReport({
+                culprit: null,
+                totalPlugins: result.totalPlugins,
+                preservedCount: result.totalPlugins,
+                history: result.history,
+                errorLog,
+                sourceLabel: source.sourceLabel,
+                lang,
+              }),
+            };
           }
-          let backupPath = null;
-          if (!dryRun) {
-            fs.mkdirSync(target.profileDir, { recursive: true });
-            if (fs.existsSync(target.patchPath)) {
-              backupPath = createTimestampedBackup(target.patchPath);
-            }
-            fs.writeFileSync(target.patchPath, result.patchedYaml, 'utf8');
-          }
+          const culpritIds = Array.isArray(result.culpritIds) && result.culpritIds.length
+            ? result.culpritIds
+            : [result.culprit.id];
+          const defaultDisabled = new Set(culpritIds);
+          const plugins = buildUiPlugins(source.yaml, defaultDisabled);
           const report = buildIssueReport({
             culprit: result.culprit,
             totalPlugins: result.totalPlugins,
@@ -905,12 +1121,42 @@ export async function runGuardMode({
           });
           return {
             culprit: result.culprit.id,
+            culprits: culpritIds,
             preservedCount: result.preservedCount,
             totalPlugins: result.totalPlugins,
+            plugins,
+            selectionSaved: false,
             diffPreview: buildDiffPreview(source.yaml, result.patchedYaml),
             report,
-            backupPath: backupPath || '',
+            backupPath: '',
           };
+        },
+        onApplySelection: async ({ disabledIds, enabledIds }) => {
+          try {
+            const updatedYaml = setDisabledPluginsInYaml(source.yaml, disabledIds, {
+              enableIds: enabledIds,
+              appendOverrides: true,
+            });
+            if (!dryRun) {
+              fs.mkdirSync(target.profileDir, { recursive: true });
+              if (!savedBackupPath && fs.existsSync(target.patchPath)) {
+                savedBackupPath = createTimestampedBackup(target.patchPath) || '';
+              }
+              fs.writeFileSync(target.patchPath, updatedYaml, 'utf8');
+            }
+            const disabledSet = new Set(disabledIds);
+            const plugins = buildUiPlugins(source.yaml, disabledSet);
+            const preservedCount = plugins.filter((p) => p.protected || !p.disabled).length;
+            return {
+              plugins,
+              preservedCount,
+              totalPlugins: plugins.length,
+              diffPreview: buildDiffPreview(source.yaml, updatedYaml),
+              backupPath: savedBackupPath,
+            };
+          } catch (err) {
+            return { error: err?.message ? String(err.message) : 'Failed to write cordis.patch.yml' };
+          }
         },
         onRestore: async () => restoreLatestBackup(target.profileDir),
       });
@@ -1129,9 +1375,138 @@ export function runDoctor({ dshHome, profile, cmdArgs = [], lang = 'zh' } = {}) 
   };
 }
 
+export async function openRecoveryPreviewDialog({
+  lang = 'zh',
+  openBrowser = true,
+} = {}) {
+  const sampleError =
+    'dsh desktop host exited with 1: demo-crash-plugin: intentional crash for dsh-plugin-bisect demo\n' +
+    '诊断报告：\n' +
+    'E:\\dsh-clean\\electron-userdata\\logs\\crash-2026-12-25T20-09-28-286Z-host.log';
+  const basePlugins = [
+    { id: 'core-web', name: '@deepseek-ai/dsh-web-app', protected: true, disabled: false },
+    { id: 'plain-workspace', name: 'dsh-plain-workspace', protected: false, disabled: false },
+    { id: 'markdown-math', name: 'dsh-markdown-math', protected: false, disabled: false },
+    { id: 'demo-crash-plugin', name: 'demo-crash-plugin', protected: false, disabled: true },
+    { id: 'session-bookmarks', name: 'dsh-session-bookmarks', protected: false, disabled: false },
+    { id: 'code-fold', name: 'dsh-code-fold', protected: false, disabled: false },
+  ];
+  const makeDiffFromDisabled = (disabledIds) =>
+    disabledIds.length
+      ? disabledIds.map((id) => `    - id: ${id}\n+     disabled: true`).join('\n')
+      : '# 全部插件保持启用（未禁用任何插件）';
+
+  return startRecoveryUiServer({
+    lang,
+    sourceLabel: 'cordis.patch.yml (preview)',
+    usedBackup: false,
+    errorExcerpt: sampleError,
+    previewMode: true,
+    openBrowser,
+    onAutoBisect: async ({ onStep }) => {
+      const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+      onStep({
+        stepNumber: 1,
+        maxSteps: 1,
+        enabledCount: 5,
+        disabledCount: 1,
+        ok: true,
+        reasons: [],
+        fastPath: true,
+      });
+      await delay(320);
+      return {
+        culprit: 'demo-crash-plugin',
+        preservedCount: 5,
+        totalPlugins: basePlugins.length,
+        plugins: basePlugins.map((p) => ({ ...p })),
+        selectionSaved: false,
+        diffPreview: makeDiffFromDisabled(['demo-crash-plugin']),
+        report: buildIssueReport({
+          culprit: { id: 'demo-crash-plugin', name: 'demo-crash-plugin' },
+          totalPlugins: basePlugins.length,
+          preservedCount: 5,
+          history: [{ step: 1 }],
+          errorLog: sampleError,
+          sourceLabel: 'cordis.patch.yml (preview)',
+          lang,
+        }),
+        backupPath: 'cordis.patch.yml.bak-preview',
+      };
+    },
+    onApplySelection: async ({ disabledIds }) => {
+      const disabledSet = new Set(disabledIds);
+      const next = basePlugins.map((p) =>
+        p.protected ? { ...p, disabled: false } : { ...p, disabled: disabledSet.has(p.id) },
+      );
+      return {
+        plugins: next,
+        preservedCount: next.filter((p) => p.protected || !p.disabled).length,
+        totalPlugins: next.length,
+        diffPreview: makeDiffFromDisabled(disabledIds),
+        backupPath: 'cordis.patch.yml.bak-preview',
+      };
+    },
+    onRestore: async () => ({ restored: true, backupPath: 'cordis.patch.yml.bak-preview' }),
+  });
+}
+
+export async function openSetupUi({
+  dshHome,
+  profile,
+  outDir = '',
+  launchCmd = '',
+  lang = 'zh',
+  platform = process.platform,
+  openBrowser = true,
+} = {}) {
+  const target = detectDshProfile({ dshHome, profile });
+  let activePreviewServer = null;
+  const setupServer = await startSetupUiServer({
+    dshHome: target.dshHome,
+    profile: target.profile,
+    outDir,
+    launchCmd,
+    lang,
+    platform,
+    openBrowser,
+    cliPath: CLI_ENTRY_PATH,
+    version: '0.4.1',
+    getDoctorSummary: () =>
+      runDoctor({ dshHome: target.dshHome, profile: target.profile, lang }),
+    buildLauncherPreview: (opts) => buildGuardLauncherSpec(opts),
+    onRestoreBackup: async () => restoreLatestBackup(target.profileDir),
+    onOpenRecoveryPreview: async () => {
+      if (activePreviewServer) {
+        try {
+          await activePreviewServer.close();
+        } catch {
+          // ignore
+        }
+      }
+      activePreviewServer = await openRecoveryPreviewDialog({ lang, openBrowser });
+      return { url: activePreviewServer.url };
+    },
+  });
+
+  const originalClose = setupServer.close;
+  setupServer.close = async () => {
+    if (activePreviewServer) {
+      await activePreviewServer.close().catch(() => {});
+      activePreviewServer = null;
+    }
+    return originalClose();
+  };
+  return setupServer;
+}
+
 export function parseArgs(argv) {
   const options = {
     guard: false,
+    watch: false,
+    enableGuard: false,
+    disableGuard: false,
+    setup: false,
     doctor: false,
     restore: false,
     installLauncher: false,
@@ -1150,6 +1525,7 @@ export function parseArgs(argv) {
     timeoutMs: 15000,
     launchCmd: '',
     outDir: '',
+    watchPid: 0,
     cmdArgs: [],
   };
 
@@ -1165,6 +1541,10 @@ export function parseArgs(argv) {
       continue;
     }
     if (arg === '--guard') options.guard = true;
+    else if (arg === '--watch') options.watch = true;
+    else if (arg === '--enable-guard') options.enableGuard = true;
+    else if (arg === '--disable-guard') options.disableGuard = true;
+    else if (arg === '--setup' || arg === '--launcher-ui') options.setup = true;
     else if (arg === '--doctor') options.doctor = true;
     else if (arg === '--restore') options.restore = true;
     else if (arg === '--install-launcher') options.installLauncher = true;
@@ -1185,6 +1565,10 @@ export function parseArgs(argv) {
       const parsed = Number.parseInt(argv[++i], 10);
       if (Number.isFinite(parsed) && parsed > 0) options.timeoutMs = parsed;
     }
+    else if (arg === '--pid' && argv[i + 1]) {
+      const parsed = Number.parseInt(argv[++i], 10);
+      if (Number.isFinite(parsed) && parsed >= 0) options.watchPid = parsed;
+    }
     else if (arg === '--launch-cmd' && argv[i + 1]) options.launchCmd = argv[++i];
     else if (arg === '--out-dir' && argv[i + 1]) options.outDir = argv[++i];
   }
@@ -1193,35 +1577,33 @@ export function parseArgs(argv) {
 }
 
 function printHelp() {
-  process.stdout.write(`dsh-plugin-bisect - Zero-dependency pre-launch crash guard & autonomous plugin bisector for DSH
+  process.stdout.write(`dsh-plugin-bisect - Zero-dependency crash guard & autonomous plugin bisector for DSH
 
 Usage:
+  dsh-plugin-bisect --enable-guard | --disable-guard [--dsh-home <dir>] [--profile <name>]
+  dsh-plugin-bisect --watch --pid <dshPid> [--launch-cmd <cmd>] [--dsh-home <dir>] [--profile <name>]
+  dsh-plugin-bisect --setup | --launcher-ui [--dsh-home <dir>] [--profile <name>]
+  dsh-plugin-bisect --install-launcher | --remove-launcher [--out-dir <dir>] -- <dsh launch command...>
   dsh-plugin-bisect --guard [--ui | --no-ui] [--health-url <url>] [--timeout-ms <ms>] -- <dsh launch command...>
   dsh-plugin-bisect --doctor [--dsh-home <dir>] [--profile <name>] [--json]
   dsh-plugin-bisect --preview-ui [--lang zh|en]
-  dsh-plugin-bisect --install-launcher [--launch-cmd "<cmd>"] [--out-dir <dir>]
-  dsh-plugin-bisect --remove-launcher [--out-dir <dir>]
-  dsh-plugin-bisect --check "<probe command>" [--health-url <url>] [--timeout-ms <ms>] [--from-bak] [--dry-run]
   dsh-plugin-bisect --restore [--dsh-home <dir>] [--profile <name>]
 
 Options:
+  --enable-guard      Enable bottom-left parallel Guard watchdog preference
+  --disable-guard     Disable Guard preference and stop running watchdog
+  --watch --pid <id>  Run detached session watchdog (multi-culprit bisect + Restart DSH)
+  --setup             Open fallback standalone Guard Launcher setup wizard (--launcher-ui)
+  --install-launcher  Create desktop standalone DSH Guard launcher shortcut
+  --remove-launcher   Remove installed desktop DSH Guard launcher shortcut
   --guard             Wrap DSH launch; silent on exit 0, runs autonomous bisect on crash
-  --doctor            Inspect DSH profile, bundles, backups, crash-*-host.log & launcher (read-only)
+  --doctor            Inspect DSH profile, bundles, backups, crash-*-host.log & watchdog status
   --ui                Open local loopback crash-recovery popup dialog on failure
-  --no-ui             Use terminal recovery menu even when invoked with --ui
   --preview-ui        Launch an interactive preview of the recovery popup dialog (safe mock data)
-  --health-url <url>  Autonomous HTTP health probe (verifies 2xx, non-empty body, no fatal markers)
-  --timeout-ms <ms>   Startup/probe timeout before treating a hang as failure (default: 15000)
-  --install-launcher  Create a separate opt-in guard shortcut (never touches original DSH)
-  --remove-launcher   Remove only the guard shortcut created by dsh-plugin-bisect
-  --launch-cmd <cmd>  DSH launch command used inside the generated launcher (default: dsh)
-  --out-dir <dir>     Output directory for the generated launcher (defaults to Desktop)
-  --check <cmd>       Probe command used in isolated temp DSH_HOME copies
-  --from-bak          Rescue plugins/settings from newest cordis.patch.yml.bak-*
   --restore           Restore the newest cordis.patch.yml.bak-* backup
   --dsh-home <dir>    Override $DSH_HOME (defaults to $DSH_HOME or ~/.dsh)
-  --profile <name>    Override profile name (auto-detects web/default)
-  --dry-run           Preview culprit & report without modifying real config
+  --profile <name>    Override profile name (DSH_PROFILE_DIR > DSH_PROFILE > web/default)
+  --dry-run           Preview culprit(s) & report without modifying real config
   --json              Print machine-readable JSON result
   --lang zh|en        Output language (default: zh)
   -h, --help          Show this help text
@@ -1339,45 +1721,297 @@ export async function main(argv = process.argv.slice(2)) {
     return res.restored ? 0 : 1;
   }
 
-  if (opts.previewUi) {
-    const sampleError =
-      'dsh desktop host exited with 1: demo-crash-plugin: intentional crash for dsh-plugin-bisect demo\n' +
-      '诊断报告：\n' +
-      'E:\\dsh-clean\\electron-userdata\\logs\\crash-2026-12-25T20-09-28-286Z-host.log';
-    const ui = await startRecoveryUiServer({
-      lang: opts.lang,
-      sourceLabel: 'cordis.patch.yml (preview)',
-      usedBackup: false,
-      errorExcerpt: sampleError,
-      previewMode: true,
-      openBrowser: true,
-      onAutoBisect: async ({ onStep }) => {
-        const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-        onStep({ stepNumber: 1, maxSteps: 1, enabledCount: 7, disabledCount: 1, ok: true, reasons: [], fastPath: true });
-        await delay(320);
-        return {
-          culprit: 'demo-crash-plugin',
-          preservedCount: 7,
-          totalPlugins: 8,
-          diffPreview: [
-            '    - id: demo-crash-plugin',
-            "      name: 'demo-crash-plugin'",
-            '+     disabled: true',
-          ].join('\n'),
-          report: buildIssueReport({
-            culprit: { id: 'demo-crash-plugin', name: 'demo-crash-plugin' },
-            totalPlugins: 8,
-            preservedCount: 7,
-            history: [{ step: 1 }],
-            errorLog: sampleError,
-            sourceLabel: 'cordis.patch.yml (preview)',
-            lang: opts.lang,
-          }),
-          backupPath: 'cordis.patch.yml.bak-preview',
+  if (opts.enableGuard || opts.disableGuard) {
+    const nextEnabled = Boolean(opts.enableGuard);
+    const updated = setGuardEnabled(target.dshHome, nextEnabled, { profile: target.profile });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(updated)}\n`);
+    } else {
+      process.stdout.write(
+        opts.lang === 'en'
+          ? `Guard watchdog ${nextEnabled ? 'enabled' : 'disabled'} (${target.dshHome})\n`
+          : `防崩看门狗已${nextEnabled ? '开启' : '关闭'}（${target.dshHome}）\n`,
+      );
+    }
+    return 0;
+  }
+
+  if (opts.watch) {
+    const launchToUse =
+      opts.launchCmd ||
+      (opts.cmdArgs.length ? opts.cmdArgs.join(' ') : '') ||
+      process.env.DSH_LAUNCH_CMD ||
+      (detectDshLaunchCandidates({ dshHome: target.dshHome, platform: process.platform })[0]?.cmd) ||
+      '';
+
+    const launchTokens = launchToUse ? splitCommandString(launchToUse) : [];
+    let activeUi = null;
+    const outcome = await runWatchdogLoop({
+      dshHome: target.dshHome,
+      profile: target.profile,
+      cmdArgs: launchTokens,
+      targetPid: opts.watchPid !== undefined ? opts.watchPid : 0,
+      onCrashDetected: async (crash) => {
+        const source = loadSourcePatch({
+          profileDir: target.profileDir,
+          patchPath: target.patchPath,
+          fromBak: Boolean(crash.usedBackup),
+        });
+        const bundlePlugins = discoverBundlePlugins({
+          dshHome: target.dshHome,
+          profileDir: target.profileDir,
+        });
+        let crashLogText = '';
+        if (crash.crashLogPath && fs.existsSync(crash.crashLogPath)) {
+          try {
+            crashLogText = fs.readFileSync(crash.crashLogPath, 'utf8');
+          } catch {
+            // ignore
+          }
+        }
+        const buildPluginsList = (yamlText, disableSet) => {
+          const parsed = parseCordisPatch(yamlText || '');
+          return mergeProfilePlugins(parsed.entries, bundlePlugins)
+            .filter((p) => !isSelfBisectPlugin(p))
+            .map((p) => ({
+              id: p.id,
+              name: p.name || p.id,
+              protected: Boolean(p.protected),
+              disabled: p.protected ? false : disableSet.has(p.id),
+            }));
         };
+        let savedBackupPath = '';
+        const ui = await startRecoveryUiServer({
+          lang: opts.lang,
+          sourceLabel: source.sourceLabel,
+          usedBackup: source.usedBackup,
+          errorExcerpt:
+            crashLogText ||
+            (crash.reason === 'sanitized_reset'
+              ? 'Profile cordis.patch.yml was reset to [] after crash; rescue source ready.'
+              : 'DSH host crash detected by parallel watchdog.'),
+          openBrowser: true,
+          onAutoBisect: async ({ onStep }) => {
+            const preflight = runPreflight(source.yaml || '', crashLogText, {
+              extraPlugins: bundlePlugins,
+            });
+            const parsed = parseCordisPatch(source.yaml || '');
+            const merged = mergeProfilePlugins(parsed.entries, bundlePlugins).filter(
+              (p) => !p.disabled && !p.protected && !isSelfBisectPlugin(p),
+            );
+
+            // 1. If we have a launch command or checkCmd, run real 3-layer multi-culprit bisect in os.tmpdir()
+            const canProbe = Boolean(launchToUse || opts.checkCmd);
+            if (canProbe) {
+              const runner = buildProbeRunner({
+                cmdArgs: launchTokens,
+                checkCmd: opts.checkCmd,
+                sourceDshHome: target.dshHome,
+                profile: target.profile,
+                timeoutMs: opts.timeoutMs || 15000,
+                healthUrl: opts.healthUrl || '',
+              });
+              const bisectRes = await runAutoBisect({
+                yaml: source.yaml,
+                runner,
+                errorLog: crashLogText,
+                bundlePlugins,
+                onStep,
+              });
+              if (bisectRes.outcome === 'baseline_failed') {
+                return {
+                  baselineFailed: true,
+                  culprit: null,
+                  culprits: [],
+                  report: buildIssueReport({
+                    culprit: null,
+                    totalPlugins: bisectRes.totalPlugins,
+                    preservedCount: bisectRes.totalPlugins,
+                    history: bisectRes.history,
+                    errorLog: crashLogText,
+                    sourceLabel: source.sourceLabel,
+                    lang: opts.lang,
+                  }),
+                };
+              }
+              if (bisectRes.outcome === 'found' && bisectRes.culprit) {
+                const culpritIds = Array.isArray(bisectRes.culpritIds) && bisectRes.culpritIds.length
+                  ? bisectRes.culpritIds
+                  : [bisectRes.culprit.id];
+                const defaultDisabled = new Set(culpritIds);
+                const previewYaml = setDisabledPluginsInYaml(source.yaml || '', culpritIds);
+                return {
+                  culprit: culpritIds[0],
+                  culprits: culpritIds,
+                  preservedCount: Math.max(0, merged.length - culpritIds.length),
+                  totalPlugins: merged.length,
+                  plugins: buildPluginsList(source.yaml, defaultDisabled),
+                  selectionSaved: false,
+                  diffPreview: buildDiffPreview(source.yaml, previewYaml),
+                  report: buildIssueReport({
+                    culprit: bisectRes.culprit,
+                    totalPlugins: merged.length,
+                    preservedCount: Math.max(0, merged.length - culpritIds.length),
+                    history: bisectRes.history,
+                    errorLog: crashLogText,
+                    sourceLabel: source.sourceLabel,
+                    lang: opts.lang,
+                  }),
+                  backupPath: '',
+                };
+              }
+            }
+
+            // 2. Fallback when probe process is not runnable: check preflight direct suspects (1 or more)
+            const suspects = preflight.directSuspectIds.filter((id) => merged.some((p) => p.id === id));
+            if (suspects.length > 0) {
+              const isolated = createIsolatedDshHome({
+                sourceDshHome: target.dshHome,
+                profile: target.profile,
+                yaml: setDisabledPluginsInYaml(source.yaml || '', suspects),
+              });
+              isolated.cleanup();
+
+              onStep({
+                stepNumber: 1,
+                maxSteps: 1,
+                enabledCount: Math.max(0, merged.length - suspects.length),
+                disabledCount: suspects.length,
+                ok: true,
+                reasons: ['crash_log_signature'],
+                fastPath: true,
+              });
+              const defaultDisabled = new Set(suspects);
+              const previewYaml = setDisabledPluginsInYaml(source.yaml || '', suspects);
+              return {
+                culprit: suspects[0],
+                culprits: suspects,
+                preservedCount: Math.max(0, merged.length - suspects.length),
+                totalPlugins: merged.length,
+                plugins: buildPluginsList(source.yaml, defaultDisabled),
+                selectionSaved: false,
+                diffPreview: buildDiffPreview(source.yaml, previewYaml),
+                report: buildIssueReport({
+                  culprit: { id: suspects.join(', '), name: suspects.join(', ') },
+                  totalPlugins: merged.length,
+                  preservedCount: Math.max(0, merged.length - suspects.length),
+                  history: [{ step: 1, verdict: 'crash_log_signature' }],
+                  errorLog: crashLogText,
+                  sourceLabel: source.sourceLabel,
+                  lang: opts.lang,
+                }),
+                backupPath: '',
+              };
+            }
+
+            // 3. No runnable probe and no direct crash-log culprit:
+            // Show full interactive checklist so user keeps manual control without false guessing
+            return {
+              culprit: null,
+              culprits: [],
+              preservedCount: merged.length,
+              totalPlugins: merged.length,
+              plugins: buildPluginsList(source.yaml, new Set()),
+              selectionSaved: false,
+              diffPreview: '',
+              report: buildIssueReport({
+                culprit: null,
+                totalPlugins: merged.length,
+                preservedCount: merged.length,
+                history: [],
+                errorLog: crashLogText,
+                sourceLabel: source.sourceLabel,
+                lang: opts.lang,
+              }),
+              backupPath: '',
+            };
+          },
+          onApplySelection: async ({ disabledIds, enabledIds }) => {
+            try {
+              const updatedYaml = setDisabledPluginsInYaml(source.yaml || '', disabledIds, {
+                enableIds: enabledIds,
+                appendOverrides: true,
+              });
+              fs.mkdirSync(target.profileDir, { recursive: true });
+              if (!savedBackupPath && fs.existsSync(target.patchPath)) {
+                savedBackupPath = createTimestampedBackup(target.patchPath) || '';
+              }
+              fs.writeFileSync(target.patchPath, updatedYaml, 'utf8');
+              const plugins = buildPluginsList(source.yaml, new Set(disabledIds));
+              return {
+                plugins,
+                preservedCount: plugins.filter((p) => p.protected || !p.disabled).length,
+                totalPlugins: plugins.length,
+                diffPreview: buildDiffPreview(source.yaml, updatedYaml),
+                backupPath: savedBackupPath,
+              };
+            } catch (err) {
+              return { error: err?.message ? String(err.message) : 'Failed to write cordis.patch.yml' };
+            }
+          },
+          onRestore: async () => restoreLatestBackup(target.profileDir),
+        });
+
+        activeUi = ui;
+        const actionResult = await ui.waitForAction();
+        activeUi = null;
+        if (actionResult && actionResult.action === 'relaunch' && launchTokens.length > 0) {
+          const inv = normalizeSpawnInvocation(launchTokens[0], launchTokens.slice(1), {
+            shell: false,
+          });
+          const relaunchEnv = { ...process.env, DSH_HOME: target.dshHome };
+          // Crucial: never leak ELECTRON_RUN_AS_NODE=1 into the relaunched DSH desktop app
+          delete relaunchEnv.ELECTRON_RUN_AS_NODE;
+          const child = spawn(inv.command, inv.args, {
+            detached: true,
+            stdio: 'ignore',
+            shell: inv.shell,
+            windowsVerbatimArguments: inv.windowsVerbatimArguments,
+            env: relaunchEnv,
+          });
+          if (typeof child.unref === 'function') child.unref();
+        }
+        try {
+          await ui.close();
+        } catch {
+          // ignore
+        }
       },
-      onRestore: async () => ({ restored: true, backupPath: 'cordis.patch.yml.bak-preview' }),
     });
+
+    if (activeUi) {
+      try {
+        await activeUi.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(outcome)}\n`);
+    }
+    return 0;
+  }
+
+  if (opts.setup) {
+    const ui = await openSetupUi({
+      dshHome: target.dshHome,
+      profile: target.profile,
+      outDir: opts.outDir,
+      launchCmd: opts.launchCmd || (opts.cmdArgs.length ? opts.cmdArgs.join(' ') : ''),
+      lang: opts.lang,
+      openBrowser: true,
+    });
+    process.stdout.write(
+      opts.lang === 'en'
+        ? `Guard launcher setup UI opened: ${ui.url}\nClose the page or press Done to exit.\n`
+        : `启动入口配置界面已打开：${ui.url}\n完成配置并点击「完成退出」即可结束。\n`,
+    );
+    await ui.waitForClose();
+    return 0;
+  }
+
+  if (opts.previewUi) {
+    const ui = await openRecoveryPreviewDialog({ lang: opts.lang, openBrowser: true });
     process.stdout.write(
       opts.lang === 'en'
         ? `Recovery dialog preview ready: ${ui.url}\nClose the dialog to exit.\n`

@@ -219,8 +219,12 @@ export function runAutoProbeProcess({
 } = {}) {
   return new Promise((resolve) => {
     const inv = normalizeSpawnInvocation(command, args, { shell });
+    const childEnv = { ...process.env };
+    if (!Object.prototype.hasOwnProperty.call(env, 'ELECTRON_RUN_AS_NODE')) {
+      delete childEnv.ELECTRON_RUN_AS_NODE;
+    }
     const child = spawn(inv.command, inv.args, {
-      env: { ...process.env, ...env },
+      env: { ...childEnv, ...env },
       shell: inv.shell,
       windowsVerbatimArguments: inv.windowsVerbatimArguments,
       stdio: ['ignore', 'pipe', 'pipe'],

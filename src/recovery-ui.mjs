@@ -268,6 +268,79 @@ export function renderRecoveryDialogHtml({
       margin: 0 -14px;
       padding: 0 14px;
     }
+    .plugin-list {
+      margin-top: 14px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #ffffff;
+      max-height: 210px;
+      overflow-y: auto;
+    }
+    .plugin-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      border-top: 1px solid var(--divider);
+      font-size: 12.5px;
+    }
+    .plugin-row:first-child { border-top: none; }
+    .plugin-row.is-culprit { background: #fef2f2; }
+    .plugin-label {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      flex: 1;
+      cursor: pointer;
+    }
+    .plugin-label.locked { cursor: default; opacity: 0.72; }
+    .plugin-name {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .plugin-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .status-running { color: var(--emerald); }
+    .status-disabled { color: var(--crimson); }
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      display: inline-block;
+    }
+    .status-running .status-dot { background: var(--emerald); }
+    .status-disabled .status-dot { background: var(--crimson); }
+    .apply-banner {
+      margin-top: 10px;
+      padding: 8px 12px;
+      border: 1px solid #a7f3d0;
+      border-radius: 8px;
+      background: #ecfdf5;
+      color: #065f46;
+      font-size: 12.5px;
+    }
+    .apply-error-banner {
+      margin-top: 10px;
+      padding: 8px 12px;
+      border: 1px solid #fecaca;
+      border-radius: 8px;
+      background: #fef2f2;
+      color: #991b1b;
+      font-size: 12.5px;
+    }
     .footer-bar {
       display: flex;
       flex-wrap: wrap;
@@ -342,25 +415,37 @@ export function renderRecoveryDialogHtml({
       winTitle: 'DeepSeek Harness · 自动防崩恢复',
       metaTag: BOOT.previewMode ? '127.0.0.1 · 预览' : '127.0.0.1 · 本地守护',
       promptTitle: '应用无法启动或已意外停止',
-      promptHint: '外部守护已拦截本次崩溃，原配置尚未修改。自动二分会先创建备份，并仅禁用引起崩溃的插件，保留其余插件与偏好设置。',
+      promptHint: '并行看门狗已拦截本次崩溃，原配置尚未修改。自动二分支持单/多问题插件排查；点击「应用勾选」时才会先创建备份再写入。',
       bakTitle: '已自动定位官方备份：',
       btnExit: '退出',
       btnRelaunch: '重启 DSH',
-      btnAuto: '全自动二分并仅禁用问题插件',
+      btnAuto: '全自动二分并定位问题插件',
       btnRestore: '从备份恢复',
       btnReport: '复制诊断报告',
       btnCopied: '已复制报告',
       runningTitle: '正在隔离目录中排查问题插件…',
-      runningHint: '全自动检查退出码、超时、致命日志与健康探针，请稍候。',
-      doneTitle: '已定位并仅禁用 1 个问题插件',
+      runningHint: '全自动检查退出码、超时、致命日志与健康探针（支持多插件联合排查），请稍候。',
+      doneTitle: '已定位并仅禁用问题插件',
+      doneSelectTitle: '已定位问题插件，打勾选择要运行的插件',
+      doneMultiTitle: (n) => '已定位 ' + n + ' 个问题插件，请打勾确认',
+      manualSelectTitle: '未能自动定性，请手动勾选排查',
+      manualSelectHint: '原配置未改动。打勾表示「正在运行」，取消打勾表示「已禁用」，确认后点击「应用勾选」生效。',
+      baselineFailedTitle: '禁用全部第三方插件后仍无法启动',
+      baselineFailedHint: '这通常不是插件问题（可能是主程序损坏、端口占用、磁盘/权限或配置格式错误）。未改动你的原配置，建议恢复备份或复制诊断报告。',
       doneHint: '已创建时间戳备份，其余健康插件与偏好设置均原样保留。',
+      doneSelectHint: '取消打勾即禁用该插件，打勾表示保持运行。确认后点击「应用勾选」即会先备份再保存。',
+      statusRunning: '正在运行',
+      statusDisabled: '已禁用',
+      statusCore: '核心保护',
+      btnApply: '应用勾选',
+      appliedNotice: '已按勾选备份并保存配置，其余插件与偏好设置已保留。',
       mCulprit: '定位插件',
-      mPreserved: '保留插件',
-      mSteps: '二分步数',
+      mPreserved: '保持运行',
+      mSteps: '排查步数',
       restoredTitle: '已从最近备份恢复配置文件',
       restoredHint: 'cordis.patch.yml 已还原为最近一份 .bak 备份。',
-      unresolvedTitle: '自动检测未能隔离单一问题插件',
-      unresolvedHint: '原配置未被修改，可从最近备份恢复或改用人工查验。',
+      unresolvedTitle: '自动检测未能隔离问题插件',
+      unresolvedHint: '原配置未被修改，可从最近备份恢复或复制诊断报告。',
       cancelledTitle: '已退出，未做任何修改',
       cancelledHint: '你可以关闭此窗口。',
       exitOk: '通过',
@@ -370,25 +455,37 @@ export function renderRecoveryDialogHtml({
       winTitle: 'DeepSeek Harness · Crash Recovery',
       metaTag: BOOT.previewMode ? '127.0.0.1 · preview' : '127.0.0.1 · local guard',
       promptTitle: 'Application failed to start or stopped unexpectedly',
-      promptHint: 'The external guard intercepted the crash before changing your profile. Auto-bisect backs up your config and disables only the failing plugin.',
+      promptHint: 'The parallel watchdog intercepted the crash before changing your profile. Auto-bisect supports single and multiple faulty plugins; a backup is created when you click Apply selection.',
       bakTitle: 'Rescue backup detected: ',
       btnExit: 'Exit',
       btnRelaunch: 'Restart DSH',
-      btnAuto: 'Auto-bisect & disable faulty plugin',
+      btnAuto: 'Auto-bisect & isolate faulty plugin(s)',
       btnRestore: 'Restore backup',
       btnReport: 'Copy diagnostic report',
       btnCopied: 'Report copied',
-      runningTitle: 'Isolating faulty plugin in temporary directory…',
-      runningHint: 'Checking exit code, timeout, fatal logs, and health probe automatically.',
-      doneTitle: 'Isolated and disabled only 1 faulty plugin',
+      runningTitle: 'Isolating faulty plugin(s) in temporary directory…',
+      runningHint: 'Checking exit code, timeout, fatal logs, and health probe automatically (multi-culprit aware).',
+      doneTitle: 'Isolated faulty plugin(s)',
+      doneSelectTitle: 'Located faulty plugin — check plugins to keep running',
+      doneMultiTitle: (n) => 'Located ' + n + ' faulty plugins — review checkboxes',
+      manualSelectTitle: 'Could not auto-isolate — review checkboxes manually',
+      manualSelectHint: 'Profile left untouched. Checked = Running, Unchecked = Disabled. Click Apply selection when ready.',
+      baselineFailedTitle: 'Still fails with all third-party plugins disabled',
+      baselineFailedHint: 'Likely not a plugin issue (corrupt app binary, port conflict, permissions, or broken config). Original profile was left untouched.',
       doneHint: 'A timestamped backup was saved and all healthy plugins and settings remain intact.',
-      mCulprit: 'Culprit',
-      mPreserved: 'Preserved',
+      doneSelectHint: 'Checked = Running, Unchecked = Disabled. Click Apply selection to back up and save.',
+      statusRunning: 'Running',
+      statusDisabled: 'Disabled',
+      statusCore: 'Protected',
+      btnApply: 'Apply selection',
+      appliedNotice: 'Backed up and saved selection to cordis.patch.yml.',
+      mCulprit: 'Culprit(s)',
+      mPreserved: 'Running',
       mSteps: 'Steps',
       restoredTitle: 'Profile restored from latest backup',
       restoredHint: 'cordis.patch.yml was reverted to the latest backup file.',
-      unresolvedTitle: 'Could not isolate a single culprit automatically',
-      unresolvedHint: 'Original profile left untouched. Restore a backup or try manual bisect.',
+      unresolvedTitle: 'Could not isolate faulty plugin automatically',
+      unresolvedHint: 'Original profile left untouched. Restore a backup or copy diagnostic report.',
       cancelledTitle: 'Exited with no changes',
       cancelledHint: 'You can close this window.',
       exitOk: 'OK',
@@ -397,6 +494,7 @@ export function renderRecoveryDialogHtml({
     const t = lang === 'en' ? en : zh;
     let copied = false;
     let pollTimer = null;
+    let draftPlugins = null;
 
     function esc(s) {
       return String(s ?? '')
@@ -446,17 +544,20 @@ export function renderRecoveryDialogHtml({
         '</svg>';
     }
 
-    async function post(path) {
+    async function post(path, payload) {
       const res = await fetch(path, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Bisect-Token': BOOT.token,
         },
-        body: '{}',
+        body: JSON.stringify(payload || {}),
       });
       if (res.ok) {
         state = await res.json();
+        if (Array.isArray(state.plugins) && state.plugins.length > 0 && !draftPlugins) {
+          draftPlugins = state.plugins.map((p) => ({ ...p }));
+        }
         render();
       }
     }
@@ -465,6 +566,9 @@ export function renderRecoveryDialogHtml({
       const res = await fetch('/api/state', { headers: { 'X-Bisect-Token': BOOT.token } });
       if (res.ok) {
         state = await res.json();
+        if (Array.isArray(state.plugins) && state.plugins.length > 0 && !draftPlugins) {
+          draftPlugins = state.plugins.map((p) => ({ ...p }));
+        }
         render();
         if (state.phase === 'running') {
           clearTimeout(pollTimer);
@@ -494,6 +598,41 @@ export function renderRecoveryDialogHtml({
         return '<span style="display:block">' + esc(line) + '</span>';
       }).join('');
       return '<pre class="diffbox">' + lines + '</pre>';
+    }
+
+    function buildLiveDiff(plugins) {
+      const disabled = (plugins || []).filter((p) => !p.protected && p.disabled);
+      if (!disabled.length) {
+        return lang === 'en'
+          ? '# All plugins kept running (none disabled)'
+          : '# 全部插件保持运行（未禁用任何插件）';
+      }
+      return disabled.map((p) => '    - id: ' + p.id + '\\n+     disabled: true').join('\\n');
+    }
+
+    function renderPluginChecklist(plugins) {
+      if (!plugins || !plugins.length) return '';
+      const culpritList = Array.isArray(state.culprits) && state.culprits.length
+        ? state.culprits
+        : (state.culprit ? [state.culprit] : []);
+      const culpritSet = new Set(culpritList);
+      const rows = plugins.map((p, idx) => {
+        const isLocked = Boolean(p.protected);
+        const isRunning = isLocked || !p.disabled;
+        const isCulprit = culpritSet.has(p.id);
+        const statusLabel = isLocked ? t.statusCore : (isRunning ? t.statusRunning : t.statusDisabled);
+        return '<div class="plugin-row ' + (isCulprit && !isRunning ? 'is-culprit' : '') + '">' +
+          '<label class="plugin-label ' + (isLocked ? 'locked' : '') + '">' +
+            '<input type="checkbox" data-pidx="' + idx + '" ' + (isRunning ? 'checked' : '') + ' ' + (isLocked ? 'disabled' : '') + ' />' +
+            '<span class="plugin-name">' + esc(p.id || p.name) + '</span>' +
+          '</label>' +
+          '<span class="plugin-status ' + (isRunning ? 'status-running' : 'status-disabled') + '">' +
+            '<span class="status-dot"></span>' +
+            esc(statusLabel) +
+          '</span>' +
+        '</div>';
+      }).join('');
+      return '<div class="plugin-list">' + rows + '</div>';
     }
 
     function buildClipboardReport() {
@@ -539,20 +678,61 @@ export function renderRecoveryDialogHtml({
           '<button class="btn btn-primary" disabled>' + esc(t.runningTitle) + '</button>';
       } else if (phase === 'resolved') {
         iconKind = 'ok';
+        const activeList = draftPlugins || state.plugins || [];
+        const hasChecklist = activeList.length > 0;
+        const culpritList = Array.isArray(state.culprits) && state.culprits.length
+          ? state.culprits
+          : (state.culprit ? [state.culprit] : []);
+        const runningCount = hasChecklist
+          ? activeList.filter((p) => p.protected || !p.disabled).length
+          : state.preservedCount;
+        const totalCount = hasChecklist ? activeList.length : state.totalPlugins;
+        const culpritSummary = culpritList.length ? culpritList.join(', ') : '-';
+        const resolvedTitle = !hasChecklist
+          ? t.doneTitle
+          : culpritList.length > 1
+            ? t.doneMultiTitle(culpritList.length)
+            : culpritList.length === 1
+              ? t.doneSelectTitle
+              : t.manualSelectTitle;
+        const resolvedHint = !hasChecklist
+          ? t.doneHint
+          : culpritList.length > 0
+            ? t.doneSelectHint
+            : t.manualSelectHint;
+        const liveDiff = hasChecklist ? buildLiveDiff(activeList) : state.diffPreview;
+
         bodyHtml =
-          '<h1>' + esc(t.doneTitle) + '</h1>' +
-          '<p class="subhint">' + esc(t.doneHint) + '</p>' +
+          '<h1>' + esc(resolvedTitle) + '</h1>' +
+          '<p class="subhint">' + esc(resolvedHint) + '</p>' +
           '<div class="metrics">' +
-            '<div><div class="metric-label">' + esc(t.mCulprit) + '</div><div class="metric-value metric-err">' + esc(state.culprit || '-') + '</div></div>' +
-            '<div><div class="metric-label">' + esc(t.mPreserved) + '</div><div class="metric-value metric-ok">' + esc(state.preservedCount) + '/' + esc(state.totalPlugins) + '</div></div>' +
+            '<div><div class="metric-label">' + esc(t.mCulprit) + '</div><div class="metric-value metric-err" title="' + esc(culpritSummary) + '">' + esc(culpritSummary) + '</div></div>' +
+            '<div><div class="metric-label">' + esc(t.mPreserved) + '</div><div class="metric-value metric-ok">' + esc(runningCount) + '/' + esc(totalCount) + '</div></div>' +
             '<div><div class="metric-label">' + esc(t.mSteps) + '</div><div class="metric-value">' + esc((state.steps || []).length) + '</div></div>' +
           '</div>' +
-          renderDiff(state.diffPreview);
+          (hasChecklist ? renderPluginChecklist(activeList) : '') +
+          (state.applyError ? '<div class="apply-error-banner">' + esc(state.applyError) + '</div>' : '') +
+          (state.selectionSaved && !state.applyError ? '<div class="apply-banner">' + esc(t.appliedNotice) + '</div>' : '') +
+          renderDiff(state.selectionSaved && state.diffPreview ? state.diffPreview : liveDiff);
         footerLeft =
           '<button class="btn btn-ghost" id="btnClose">' + esc(t.btnExit) + '</button>';
         footerRight =
           '<button class="btn btn-secondary" id="btnCopy">' + esc(copied ? t.btnCopied : t.btnReport) + '</button>' +
-          '<button class="btn btn-primary" id="btnRelaunch">' + esc(t.btnRelaunch) + '</button>';
+          (hasChecklist
+            ? '<button class="btn ' + (state.selectionSaved ? 'btn-secondary' : 'btn-primary') + '" id="btnApply">' + esc(t.btnApply) + '</button>'
+            : '') +
+          '<button class="btn ' + (hasChecklist && !state.selectionSaved ? 'btn-secondary' : 'btn-primary') + '" id="btnRelaunch">' + esc(t.btnRelaunch) + '</button>';
+      } else if (phase === 'baseline_failed') {
+        iconKind = 'error';
+        bodyHtml =
+          '<h1>' + esc(t.baselineFailedTitle) + '</h1>' +
+          '<p class="subhint">' + esc(t.baselineFailedHint) + '</p>' +
+          renderSteps(state.steps);
+        footerLeft =
+          '<button class="btn btn-ghost" id="btnClose">' + esc(t.btnExit) + '</button>' +
+          '<button class="btn btn-secondary" id="btnCopy">' + esc(copied ? t.btnCopied : t.btnReport) + '</button>';
+        footerRight =
+          '<button class="btn btn-primary" id="btnRestore">' + esc(t.btnRestore) + '</button>';
       } else if (phase === 'restored') {
         iconKind = 'ok';
         bodyHtml =
@@ -573,7 +753,8 @@ export function renderRecoveryDialogHtml({
           '<p class="subhint">' + esc(t.unresolvedHint) + '</p>' +
           renderSteps(state.steps);
         footerLeft =
-          '<button class="btn btn-ghost" id="btnClose">' + esc(t.btnExit) + '</button>';
+          '<button class="btn btn-ghost" id="btnClose">' + esc(t.btnExit) + '</button>' +
+          '<button class="btn btn-secondary" id="btnCopy">' + esc(copied ? t.btnCopied : t.btnReport) + '</button>';
         footerRight =
           '<button class="btn btn-primary" id="btnRestore">' + esc(t.btnRestore) + '</button>';
       }
@@ -604,10 +785,31 @@ export function renderRecoveryDialogHtml({
           : '');
 
       const bind = (id, fn) => { const b = document.getElementById(id); if (b) b.onclick = fn; };
+      el.querySelectorAll('[data-pidx]').forEach((chk) => {
+        chk.onchange = () => {
+          const idx = Number(chk.getAttribute('data-pidx'));
+          if (draftPlugins && draftPlugins[idx] && !draftPlugins[idx].protected) {
+            draftPlugins[idx].disabled = !chk.checked;
+            state.selectionSaved = false;
+            render();
+          }
+        };
+      });
       bind('btnAuto', async () => {
+        draftPlugins = null;
         await post('/api/auto-bisect');
         if (state.phase === 'running') {
           pollTimer = setTimeout(refresh, 200);
+        }
+      });
+      bind('btnApply', async () => {
+        const list = draftPlugins || state.plugins || [];
+        const disabledIds = list.filter((p) => !p.protected && p.disabled).map((p) => p.id);
+        const enabledIds = list.filter((p) => p.protected || !p.disabled).map((p) => p.id);
+        await post('/api/apply-selection', { disabledIds, enabledIds });
+        if (Array.isArray(state.plugins) && state.plugins.length > 0) {
+          draftPlugins = state.plugins.map((p) => ({ ...p }));
+          render();
         }
       });
       bind('btnRestore', () => post('/api/restore'));
@@ -640,6 +842,7 @@ export async function startRecoveryUiServer({
   usedBackup = false,
   errorExcerpt = '',
   onAutoBisect,
+  onApplySelection,
   onRestore,
   openBrowser = true,
   previewMode = false,
@@ -652,8 +855,12 @@ export async function startRecoveryUiServer({
     errorExcerpt: String(errorExcerpt || '').slice(0, 1200),
     steps: [],
     culprit: null,
+    culprits: [],
     preservedCount: 0,
     totalPlugins: 0,
+    plugins: [],
+    selectionSaved: false,
+    applyError: '',
     diffPreview: '',
     report: '',
     backupPath: '',
@@ -668,6 +875,23 @@ export async function startRecoveryUiServer({
       resolve(payload);
     };
   });
+
+  const readJsonBody = (req) =>
+    new Promise((resolve) => {
+      const chunks = [];
+      let total = 0;
+      req.on('data', (c) => {
+        total += c.length;
+        if (total <= 65536) chunks.push(c);
+      });
+      req.on('end', () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+        } catch {
+          resolve({});
+        }
+      });
+    });
 
   const server = http.createServer(async (req, res) => {
     const reqPath = (req.url || '/').split('?')[0];
@@ -715,6 +939,8 @@ export async function startRecoveryUiServer({
       }
       state.phase = 'running';
       state.steps = [];
+      state.plugins = [];
+      state.selectionSaved = false;
       sendJson(200, state);
 
       Promise.resolve()
@@ -731,21 +957,74 @@ export async function startRecoveryUiServer({
               });
             },
           });
-          if (outcome && outcome.culprit) {
+          const culpritList = Array.isArray(outcome?.culprits) && outcome.culprits.length
+            ? outcome.culprits
+            : (outcome?.culprit ? [outcome.culprit] : []);
+          const pluginList = Array.isArray(outcome?.plugins) ? outcome.plugins : [];
+          if (outcome && outcome.baselineFailed) {
+            state.phase = 'baseline_failed';
+            state.report = outcome.report || '';
+            state.culprit = null;
+            state.culprits = [];
+            state.plugins = [];
+          } else if (outcome && (culpritList.length > 0 || pluginList.length > 0)) {
             state.phase = 'resolved';
-            state.culprit = outcome.culprit;
+            state.culprit = culpritList[0] || null;
+            state.culprits = culpritList;
             state.preservedCount = outcome.preservedCount;
             state.totalPlugins = outcome.totalPlugins;
+            state.plugins = pluginList;
+            state.selectionSaved = Boolean(outcome.selectionSaved);
+            state.applyError = '';
             state.diffPreview = outcome.diffPreview || '';
             state.report = outcome.report || '';
             state.backupPath = outcome.backupPath || '';
           } else {
             state.phase = 'unresolved';
+            state.report = outcome?.report || '';
           }
         })
         .catch(() => {
           state.phase = 'unresolved';
         });
+      return;
+    }
+
+    if (req.method === 'POST' && reqPath === '/api/apply-selection') {
+      const body = await readJsonBody(req);
+      const disabledIds = Array.isArray(body.disabledIds) ? body.disabledIds.map(String) : [];
+      const enabledIds = Array.isArray(body.enabledIds) ? body.enabledIds.map(String) : [];
+      state.applyError = '';
+      if (typeof onApplySelection === 'function') {
+        try {
+          const resApply = await onApplySelection({ disabledIds, enabledIds });
+          if (resApply?.error) {
+            state.applyError = String(resApply.error);
+            state.selectionSaved = false;
+            sendJson(200, state);
+            return;
+          }
+          if (resApply) {
+            if (Array.isArray(resApply.plugins)) state.plugins = resApply.plugins;
+            if (typeof resApply.diffPreview === 'string') state.diffPreview = resApply.diffPreview;
+            if (typeof resApply.backupPath === 'string') state.backupPath = resApply.backupPath;
+            if (typeof resApply.preservedCount === 'number') state.preservedCount = resApply.preservedCount;
+            if (typeof resApply.totalPlugins === 'number') state.totalPlugins = resApply.totalPlugins;
+          }
+        } catch (err) {
+          state.applyError = err?.message ? String(err.message) : 'Failed to save selection';
+          state.selectionSaved = false;
+          sendJson(200, state);
+          return;
+        }
+      } else {
+        const disabledSet = new Set(disabledIds);
+        state.plugins = (state.plugins || []).map((p) =>
+          p.protected ? { ...p, disabled: false } : { ...p, disabled: disabledSet.has(p.id) },
+        );
+      }
+      state.selectionSaved = true;
+      sendJson(200, state);
       return;
     }
 

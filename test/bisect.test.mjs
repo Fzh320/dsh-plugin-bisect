@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
+import vm from 'node:vm';
 import {
   LAUNCHER_MARKER,
   answerBad,
@@ -15,27 +16,36 @@ import {
   buildIssueReport,
   createBisectSession,
   createGuardLauncher,
+  detectDshLaunchCandidates,
   extractErrorHints,
+  getWatchdogStatus,
   inspectProbeResult,
   maxStepsFor,
   mergeProfilePlugins,
   normalizeSpawnInvocation,
   parseCordisPatch,
   probeHealthUrl,
+  readGuardConfig,
   redactReportText,
   removeGuardLauncher,
   runAutoProbeProcess,
   runPreflight,
+  runWatchdogLoop,
   setDisabledPluginsInYaml,
+  setGuardEnabled,
+  spawnWatchdogSidecar,
   startRecoveryUiServer,
   summarizePatchDiff,
   undoStep,
+  writeGuardConfig,
 } from '../src/index.mjs';
 import { apply as applyBisectPlugin, name as pluginName } from '../src/plugin.mjs';
 import {
   createIsolatedDshHome,
+  detectDshProfile,
   discoverBundlePlugins,
   findLatestBackup,
+  openSetupUi,
   readRecentHostCrashLog,
   resolveCrashLogDirs,
   restoreLatestBackup,
@@ -677,7 +687,7 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
   // 1. cordis.patch.yml points to dsh-plugin-bisect/plugin matching package.json exports
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.3.6');
+  assert.equal(pkgJson.version, '0.4.1');
   assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
 
@@ -1017,3 +1027,616 @@ setTimeout(() => {}, 10000);
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('v0.4.0 setup UI: real disk guard launcher install/remove, candidate detection, CSRF protection, and plugin openSetupUi', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v040-setup-'));
+  const appDir = path.join(tmpRoot, 'dsh-app');
+  const dshHome = path.join(appDir, '.dsh');
+  const profileDir = path.join(dshHome, 'profiles', 'web');
+  const outDir = path.join(tmpRoot, 'desktop');
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(path.join(profileDir, 'cordis.patch.yml'), SAMPLE_PATCH, 'utf8');
+  fs.writeFileSync(path.join(appDir, 'DeepSeek Harness.exe'), 'mock-exe', 'utf8');
+
+  // 1. Double-click setup helpers exist in package root
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'DSH Guard Setup.cmd')), true);
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'DSH Guard Setup.command')), true);
+
+  // 2. Candidate detection finds executable next to dshHome
+  const winCandidates = detectDshLaunchCandidates({ platform: 'win32', dshHome });
+  assert.ok(
+    winCandidates.some((c) => c.exists && c.cmd.endsWith('DeepSeek Harness.exe')),
+  );
+
+  const ui = await openSetupUi({
+    dshHome,
+    profile: 'web',
+    outDir,
+    launchCmd: path.join(appDir, 'DeepSeek Harness.exe'),
+    platform: 'win32',
+    lang: 'zh',
+    openBrowser: false,
+  });
+
+  try {
+    // 3. Setup page serves CSP-protected HTML
+    const pageRes = await fetch(ui.url);
+    assert.equal(pageRes.status, 200);
+    assert.match(pageRes.headers.get('content-security-policy') || '', /default-src 'none'/);
+    const html = await pageRes.text();
+    assert.match(html, /启动入口与守护配置/);
+
+    // 4. Rejects missing CSRF token
+    const badRes = await fetch(`${ui.url}api/install-launcher`, { method: 'POST' });
+    assert.equal(badRes.status, 403);
+
+    // 5. POST /api/install-launcher writes real marked DSH Guard.cmd to outDir
+    const installRes = await fetch(`${ui.url}api/install-launcher`, {
+      method: 'POST',
+      headers: { 'X-Bisect-Token': ui.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        platform: 'win32',
+        outDir,
+        launchCmd: 'E:\\dsh-clean\\DeepSeek Harness.exe',
+        useUi: true,
+      }),
+    });
+    assert.equal(installRes.status, 200);
+    const installedState = await installRes.json();
+    assert.equal(installedState.launcher.exists, true);
+    assert.equal(installedState.launcher.managedByBisect, true);
+    const launcherPath = path.join(outDir, 'DSH Guard.cmd');
+    assert.equal(fs.existsSync(launcherPath), true);
+    const launcherBody = fs.readFileSync(launcherPath, 'utf8');
+    assert.ok(launcherBody.includes(LAUNCHER_MARKER));
+    assert.ok(launcherBody.includes('DeepSeek Harness.exe'));
+
+    // 6. POST /api/remove-launcher safely removes only the marked file
+    const removeRes = await fetch(`${ui.url}api/remove-launcher`, {
+      method: 'POST',
+      headers: { 'X-Bisect-Token': ui.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ platform: 'win32', outDir }),
+    });
+    assert.equal(removeRes.status, 200);
+    const removedState = await removeRes.json();
+    assert.equal(removedState.launcher.exists, false);
+    assert.equal(fs.existsSync(launcherPath), false);
+
+    // 7. Plugin apply() exposes openSetupUi and safely tolerates Cordis command hook
+    let registeredCmd = '';
+    const actions = applyBisectPlugin(
+      {
+        provide() {},
+        command(cmdName) {
+          registeredCmd = cmdName;
+          return { action() {} };
+        },
+      },
+      { dshHome, profile: 'web', outDir, platform: 'linux' },
+    );
+    assert.equal(registeredCmd, 'bisect.setup');
+    const pluginUi = await actions.openSetupUi({ openBrowser: false });
+    assert.match(pluginUi.url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+    await pluginUi.close();
+  } finally {
+    await ui.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.0 unified scheme: watchdog, DSH bottom-left sidebar.footer.action slot, HTTP routes, and checkbox apply-selection', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v050-watchdog-'));
+  const dshHome = path.join(tmpRoot, 'dsh-home');
+  const profileDir = path.join(dshHome, 'profiles', 'web');
+  const logsDir = path.join(dshHome, 'electron-userdata', 'logs');
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.writeFileSync(path.join(profileDir, 'cordis.patch.yml'), SAMPLE_PATCH, 'utf8');
+
+  try {
+    // 1. Disabled by default; spawnWatchdogSidecar skips when Guard is OFF
+    const initialStatus = getWatchdogStatus(dshHome);
+    assert.equal(initialStatus.enabled, false);
+    const skipSpawn = spawnWatchdogSidecar({ dshHome, profile: 'web', targetPid: 43210 });
+    assert.equal(skipSpawn.spawned, false);
+    assert.equal(skipSpawn.reason, 'disabled');
+
+    // 2. Enabling Guard & toggling via plugin HTTP routes (/api/dsh-bisect.status & /api/dsh-bisect.toggle)
+    const routes = new Map();
+    const spawnCalls = [];
+    const fakeSpawn = (cmd, args, opts) => {
+      spawnCalls.push({ cmd, args, opts });
+      return { pid: process.pid, unref() {} };
+    };
+    applyBisectPlugin(
+      {
+        provide() {},
+        connection: {
+          fetch: {
+            register(def) {
+              routes.set(def.path, def);
+              return () => routes.delete(def.path);
+            },
+          },
+        },
+      },
+      { dshHome, profile: 'web', watchTargetPid: 98765, spawnFn: fakeSpawn },
+    );
+
+    assert.ok(routes.has('/api/dsh-bisect.status'));
+    assert.ok(routes.has('/api/dsh-bisect.toggle'));
+
+    const statusBefore = await routes.get('/api/dsh-bisect.status').fetch(new Request('http://127.0.0.1/api/dsh-bisect.status'));
+    assert.equal((await statusBefore.json()).enabled, false);
+
+    const toggledOn = await routes.get('/api/dsh-bisect.toggle').fetch(
+      new Request('http://127.0.0.1/api/dsh-bisect.toggle', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: true }),
+      }),
+    );
+    const onJson = await toggledOn.json();
+    assert.equal(onJson.enabled, true);
+    assert.equal(onJson.running, true);
+    assert.equal(spawnCalls.length, 1);
+    assert.equal(spawnCalls[0].cmd, process.execPath);
+    assert.ok(spawnCalls[0].args.includes('--watch'));
+    assert.ok(spawnCalls[0].args.includes('98765'));
+    assert.equal(spawnCalls[0].opts.detached, true);
+    assert.equal(spawnCalls[0].opts.windowsHide, true);
+    assert.equal(spawnCalls[0].opts.env.ELECTRON_RUN_AS_NODE, '1');
+
+    // Deduplicates while same watchPid/targetPid is alive
+    const dupSpawn = spawnWatchdogSidecar({
+      dshHome,
+      profile: 'web',
+      targetPid: 98765,
+      spawnFn: fakeSpawn,
+    });
+    assert.equal(dupSpawn.spawned, false);
+    assert.equal(dupSpawn.reason, 'already_running');
+
+    // 3. client.js mounts GuardFooterButton into DSH sidebar.footer.action list slot with required id
+    const clientCode = fs.readFileSync(path.resolve(process.cwd(), 'client.js'), 'utf8');
+    let loadedModule = null;
+    const sandbox = {
+      window: {
+        __ModuleLoader__: {
+          load(mod) {
+            loadedModule = mod;
+          },
+        },
+      },
+    };
+    vm.runInNewContext(clientCode, sandbox);
+    assert.equal(loadedModule.id, 'dsh-plugin-bisect');
+    const fakeReact = {
+      createElement: () => null,
+      useState: (init) => [init, () => {}],
+      useEffect: () => {},
+      useCallback: (fn) => fn,
+    };
+    const pluginDef = loadedModule.factory(() => fakeReact);
+    assert.deepEqual([...pluginDef.inject], ['slots']);
+    const registeredSlots = [];
+    const dispose = pluginDef.apply({
+      slots: {
+        inject(_name, fn) {
+          return fn();
+        },
+        register(meta, component) {
+          registeredSlots.push({ meta, component });
+          return () => {};
+        },
+      },
+    });
+    assert.equal(registeredSlots.length, 1);
+    assert.equal(registeredSlots[0].meta.name, 'sidebar.footer.action');
+    assert.equal(registeredSlots[0].meta.id, 'dsh-plugin-bisect-guard-switch');
+    assert.equal(registeredSlots[0].meta.key, 'dsh-plugin-bisect/guard-switch');
+    dispose();
+
+    // 4. Watchdog loop exits cleanly when watched PID terminates without crash
+    const cleanOutcome = await runWatchdogLoop({
+      dshHome,
+      profile: 'web',
+      targetPid: 55555,
+      pollIntervalMs: 10,
+      cleanExitGraceMs: 10,
+      maxIterations: 5,
+      isAlive: () => false,
+    });
+    assert.equal(cleanOutcome.reason, 'clean_exit');
+
+    // 5. Watchdog loop triggers onCrashDetected when new host crash log appears
+    let triggeredCrash = null;
+    const crashOutcome = await runWatchdogLoop({
+      dshHome,
+      profile: 'web',
+      targetPid: 55555,
+      pollIntervalMs: 15,
+      cleanExitGraceMs: 10,
+      maxIterations: 5,
+      isAlive: () => true,
+      sleep: async () => {
+        const logPath = path.join(logsDir, 'crash-2026-12-25T21-00-00-host.log');
+        fs.writeFileSync(logPath, 'dsh desktop host exited with 1: broken-plugin: crash\n', 'utf8');
+      },
+      onCrashDetected: async (crash) => {
+        triggeredCrash = crash;
+      },
+    });
+    assert.equal(crashOutcome.reason, 'host_crash_log');
+    assert.equal(crashOutcome.crashLogPath.endsWith('host.log'), true);
+    assert.equal(triggeredCrash.reason, 'host_crash_log');
+
+    // 6. CLI --disable-guard and --enable-guard flags update persisted config cleanly
+    const binPath = path.resolve(process.cwd(), 'bin', 'dsh-plugin-bisect.mjs');
+    const disRes = await execFileAsync(process.execPath, [
+      binPath,
+      '--disable-guard',
+      '--dsh-home',
+      dshHome,
+      '--profile',
+      'web',
+      '--json',
+    ]);
+    assert.equal(JSON.parse(disRes.stdout).enabled, false);
+    assert.equal(readGuardConfig(dshHome).enabled, false);
+
+    // 7. Recovery UI checkbox POST /api/apply-selection allows user to override disabled list
+    let appliedPayload = null;
+    const uiServer = await startRecoveryUiServer({
+      lang: 'zh',
+      openBrowser: false,
+      onAutoBisect: async () => ({
+        culprit: 'plugin-a',
+        preservedCount: 2,
+        totalPlugins: 3,
+        plugins: [
+          { id: 'core-web', name: '@deepseek-ai/dsh-web-app', protected: true, disabled: false },
+          { id: 'plugin-a', name: 'dsh-plugin-a', protected: false, disabled: true },
+          { id: 'plugin-b', name: 'dsh-plugin-b', protected: false, disabled: false },
+        ],
+        selectionSaved: false,
+        diffPreview: '    - id: plugin-a\n+     disabled: true',
+      }),
+      onApplySelection: async (payload) => {
+        appliedPayload = payload;
+        return {
+          plugins: [
+            { id: 'core-web', name: '@deepseek-ai/dsh-web-app', protected: true, disabled: false },
+            { id: 'plugin-a', name: 'dsh-plugin-a', protected: false, disabled: false },
+            { id: 'plugin-b', name: 'dsh-plugin-b', protected: false, disabled: true },
+          ],
+          preservedCount: 2,
+          totalPlugins: 3,
+          diffPreview: '    - id: plugin-b\n+     disabled: true',
+        };
+      },
+    });
+    try {
+      await fetch(`${uiServer.url}api/auto-bisect`, {
+        method: 'POST',
+        headers: { 'X-Bisect-Token': uiServer.token },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const applyRes = await fetch(`${uiServer.url}api/apply-selection`, {
+        method: 'POST',
+        headers: { 'X-Bisect-Token': uiServer.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          disabledIds: ['plugin-b'],
+          enabledIds: ['core-web', 'plugin-a'],
+        }),
+      });
+      assert.equal(applyRes.status, 200);
+      const applyJson = await applyRes.json();
+      assert.equal(applyJson.selectionSaved, true);
+      assert.deepEqual(appliedPayload.disabledIds, ['plugin-b']);
+      assert.equal(applyJson.plugins.find((p) => p.id === 'plugin-a').disabled, false);
+      assert.equal(applyJson.plugins.find((p) => p.id === 'plugin-b').disabled, true);
+    } finally {
+      await uiServer.close();
+    }
+
+    setGuardEnabled(dshHome, false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.1 runtime compatibility: inject connection, slot id, env profile priority, zombie cleanup, and crash log dirs', async () => {
+  // 1. plugin.mjs exports inject = ['connection']
+  const pluginModule = await import('../src/plugin.mjs');
+  assert.equal(pluginModule.name, 'dsh-plugin-bisect');
+  assert.deepEqual(pluginModule.inject, ['connection']);
+
+  // 2. detectDshProfile respects DSH_PROFILE_DIR and DSH_PROFILE with top priority
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v051-profile-'));
+  const dshHome = path.join(tmpRoot, 'dsh');
+  const webDir = path.join(dshHome, 'profiles', 'web');
+  const customDir = path.join(dshHome, 'profiles', 'clean-custom');
+  const directDir = path.join(tmpRoot, 'isolated-profile');
+  fs.mkdirSync(webDir, { recursive: true });
+  fs.mkdirSync(customDir, { recursive: true });
+  fs.mkdirSync(directDir, { recursive: true });
+
+  const prevEnvDir = process.env.DSH_PROFILE_DIR;
+  const prevEnvProfile = process.env.DSH_PROFILE;
+  try {
+    // 2a. Priority to DSH_PROFILE_DIR
+    process.env.DSH_PROFILE_DIR = directDir;
+    delete process.env.DSH_PROFILE;
+    const directResult = detectDshProfile({ dshHome });
+    assert.equal(directResult.profileDir, directDir);
+    assert.equal(directResult.profile, 'isolated-profile');
+
+    // 2b. Priority to DSH_PROFILE when DSH_PROFILE_DIR is unset
+    delete process.env.DSH_PROFILE_DIR;
+    process.env.DSH_PROFILE = 'clean-custom';
+    const profileResult = detectDshProfile({ dshHome });
+    assert.equal(profileResult.profile, 'clean-custom');
+    assert.equal(profileResult.profileDir, customDir);
+
+    // 2c. Fallback to web when no env vars set
+    delete process.env.DSH_PROFILE;
+    const fallbackResult = detectDshProfile({ dshHome });
+    assert.equal(fallbackResult.profile, 'web');
+  } finally {
+    if (prevEnvDir !== undefined) process.env.DSH_PROFILE_DIR = prevEnvDir;
+    else delete process.env.DSH_PROFILE_DIR;
+    if (prevEnvProfile !== undefined) process.env.DSH_PROFILE = prevEnvProfile;
+    else delete process.env.DSH_PROFILE;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 3. spawnWatchdogSidecar cleans up previous watcher on new host pid
+  const tmpWatchRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v051-zombie-'));
+  const watchDshHome = path.join(tmpWatchRoot, 'home');
+  fs.mkdirSync(watchDshHome, { recursive: true });
+  try {
+    let killedPids = [];
+    const originalKill = process.kill;
+    process.kill = (pid, signal) => {
+      if (signal === 'SIGTERM') killedPids.push(pid);
+      return true;
+    };
+    try {
+      writeGuardConfig(watchDshHome, {
+        enabled: true,
+        watchPid: 12345,
+        targetPid: 11111,
+      });
+
+      // Spawning with new targetPid (22222) should terminate old watchPid (12345)
+      const spawned = spawnWatchdogSidecar({
+        dshHome: watchDshHome,
+        targetPid: 22222,
+        spawnFn: () => ({ pid: 67890, unref() {} }),
+      });
+      assert.equal(spawned.spawned, true);
+      assert.equal(spawned.watchPid, 67890);
+      assert.ok(killedPids.includes(12345));
+    } finally {
+      process.kill = originalKill;
+    }
+
+    // 4. runWatchdogLoop handles targetPid = 0 cleanly without infinite hang
+    const loopRes = await runWatchdogLoop({
+      dshHome: watchDshHome,
+      targetPid: 0,
+      pollIntervalMs: 10,
+      cleanExitGraceMs: 10,
+      isAlive: () => false,
+      maxIterations: 3,
+    });
+    assert.equal(loopRes.reason, 'clean_exit');
+
+    // 5. resolveCrashLogDirs scans exeDir/electron-userdata/logs and exeDir/logs
+    const dummyExe = path.join(tmpWatchRoot, 'bin', 'DeepSeek Harness.exe');
+    fs.mkdirSync(path.dirname(dummyExe), { recursive: true });
+    fs.writeFileSync(dummyExe, '', 'utf8');
+    const logDirs = resolveCrashLogDirs({
+      dshHome: watchDshHome,
+      cmdArgs: [dummyExe],
+    });
+    assert.ok(logDirs.some((d) => d.includes(path.join('bin', 'electron-userdata', 'logs'))));
+    assert.ok(logDirs.some((d) => d.includes(path.join('bin', 'logs'))));
+    assert.ok(logDirs.some((d) => d.includes(path.join('home', 'electron-userdata', 'logs'))));
+  } finally {
+    fs.rmSync(tmpWatchRoot, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.1 extreme cases (3 layers): multi-culprit bisect, conflict prune, baseline_failed, UI error/manual fallback, ELECTRON_RUN_AS_NODE strip, and cmdArgs watch logs', async () => {
+  const sampleYaml = [
+    '- insert:',
+    '    - id: core-web',
+    "      name: '@deepseek-ai/dsh-web-app'",
+    '    - id: p1',
+    "      name: 'dsh-p1'",
+    '    - id: p2',
+    "      name: 'dsh-p2'",
+    '    - id: p3',
+    "      name: 'dsh-p3'",
+    '    - id: p4',
+    "      name: 'dsh-p4'",
+    '    - id: p5',
+    "      name: 'dsh-p5'",
+    '    - id: p6',
+    "      name: 'dsh-p6'",
+    '',
+  ].join('\n');
+
+  // 1. Multi-culprit: BOTH p2 and p5 independently crash DSH
+  const multiRes = await runAutoBisect({
+    yaml: sampleYaml,
+    runner: async ({ disabledIds }) => {
+      const disabled = new Set(disabledIds);
+      const ok = disabled.has('p2') && disabled.has('p5');
+      return { ok };
+    },
+  });
+  assert.equal(multiRes.outcome, 'found');
+  assert.deepEqual([...multiRes.culpritIds].sort(), ['p2', 'p5']);
+  assert.equal(multiRes.preservedCount, 5);
+
+  // 2. Conflict pair: p1 + p4 together crash, each alone is OK -> pruning keeps minimal 1 disabled
+  const conflictRes = await runAutoBisect({
+    yaml: sampleYaml,
+    runner: async ({ disabledIds }) => {
+      const disabled = new Set(disabledIds);
+      const bothActive = !disabled.has('p1') && !disabled.has('p4');
+      return { ok: !bothActive };
+    },
+  });
+  assert.equal(conflictRes.outcome, 'found');
+  assert.equal(conflictRes.culpritIds.length, 1);
+  assert.ok(conflictRes.culpritIds[0] === 'p1' || conflictRes.culpritIds[0] === 'p4');
+
+  // 3. Layer 1 multi-suspect fast path with false positive pruning
+  const fastMultiRes = await runAutoBisect({
+    yaml: sampleYaml,
+    errorLog: 'Failed to load dsh-p1\nCrash in dsh-p3',
+    runner: async ({ disabledIds }) => {
+      const disabled = new Set(disabledIds);
+      return { ok: disabled.has('p3') };
+    },
+  });
+  assert.equal(fastMultiRes.outcome, 'found');
+  assert.deepEqual(fastMultiRes.culpritIds, ['p3']);
+
+  // 4. Layer 3 baseline_failed: crashes even with ALL third-party plugins disabled
+  const baseFailRes = await runAutoBisect({
+    yaml: sampleYaml,
+    runner: async () => ({ ok: false }),
+  });
+  assert.equal(baseFailRes.outcome, 'baseline_failed');
+  assert.equal(baseFailRes.culprit, null);
+  assert.deepEqual(baseFailRes.culpritIds, []);
+  assert.equal(baseFailRes.patchedYaml, sampleYaml);
+
+  // 5. Recovery UI handles baselineFailed, manual checklist when culprit=null, and applyError
+  const uiBase = await startRecoveryUiServer({
+    openBrowser: false,
+    onAutoBisect: async () => ({ baselineFailed: true, culprit: null, report: 'non-plugin crash' }),
+  });
+  try {
+    await fetch(`${uiBase.url}api/auto-bisect`, {
+      method: 'POST',
+      headers: { 'X-Bisect-Token': uiBase.token },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const st = await (await fetch(`${uiBase.url}api/state`, { headers: { 'X-Bisect-Token': uiBase.token } })).json();
+    assert.equal(st.phase, 'baseline_failed');
+  } finally {
+    await uiBase.close();
+  }
+
+  const uiManual = await startRecoveryUiServer({
+    openBrowser: false,
+    onAutoBisect: async () => ({
+      culprit: null,
+      culprits: [],
+      preservedCount: 2,
+      totalPlugins: 2,
+      plugins: [
+        { id: 'p1', name: 'dsh-p1', protected: false, disabled: false },
+        { id: 'p2', name: 'dsh-p2', protected: false, disabled: false },
+      ],
+    }),
+    onApplySelection: async () => ({ error: 'EACCES: read-only file' }),
+  });
+  try {
+    const html = await (await fetch(uiManual.url)).text();
+    assert.match(html, /buildLiveDiff/);
+    assert.match(html, /\.status-disabled \{ color: var\(--crimson\); \}/);
+
+    await fetch(`${uiManual.url}api/auto-bisect`, {
+      method: 'POST',
+      headers: { 'X-Bisect-Token': uiManual.token },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const st1 = await (await fetch(`${uiManual.url}api/state`, { headers: { 'X-Bisect-Token': uiManual.token } })).json();
+    assert.equal(st1.phase, 'resolved');
+    assert.equal(st1.plugins.length, 2);
+
+    const st2 = await (await fetch(`${uiManual.url}api/apply-selection`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Bisect-Token': uiManual.token },
+      body: JSON.stringify({ disabledIds: ['p1'], enabledIds: ['p2'] }),
+    })).json();
+    assert.equal(st2.selectionSaved, false);
+    assert.match(st2.applyError, /EACCES/);
+  } finally {
+    await uiManual.close();
+  }
+
+  // 6. runAutoProbeProcess strips inherited ELECTRON_RUN_AS_NODE=1
+  const prevElectronEnv = process.env.ELECTRON_RUN_AS_NODE;
+  process.env.ELECTRON_RUN_AS_NODE = '1';
+  try {
+    const probeRes = await runAutoProbeProcess({
+      command: process.execPath,
+      args: ['-e', 'console.log("HAS=" + String(process.env.ELECTRON_RUN_AS_NODE));'],
+      timeoutMs: 5000,
+    });
+    assert.equal(probeRes.ok, true);
+    assert.match(probeRes.output, /HAS=undefined/);
+  } finally {
+    if (prevElectronEnv === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+    else process.env.ELECTRON_RUN_AS_NODE = prevElectronEnv;
+  }
+
+  // 7. client.js supports degraded warning state & plugin.mjs surfaces spawn errors
+  const clientCode = fs.readFileSync(path.resolve(process.cwd(), 'client.js'), 'utf8');
+  assert.match(clientCode, /守护: 异常/);
+  assert.match(clientCode, /status\.running/);
+
+  // 8. runWatchdogLoop forwards cmdArgs to detect exe-adjacent crash logs
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v041-extreme-'));
+  try {
+    const homeDir = path.join(tmpRoot, 'home');
+    const exeDir = path.join(tmpRoot, 'app');
+    const exePath = path.join(exeDir, 'DeepSeek Harness.exe');
+    const exeLogDir = path.join(exeDir, 'electron-userdata', 'logs');
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(exeLogDir, { recursive: true });
+    fs.writeFileSync(exePath, '', 'utf8');
+    setGuardEnabled(homeDir, true, { profile: 'web' });
+
+    const crashPromise = runWatchdogLoop({
+      dshHome: homeDir,
+      profile: 'web',
+      cmdArgs: [exePath],
+      targetPid: process.pid,
+      pollIntervalMs: 20,
+      maxIterations: 15,
+    });
+    setTimeout(() => {
+      fs.writeFileSync(path.join(exeLogDir, 'crash-test-host.log'), 'boom in dsh-p2', 'utf8');
+    }, 35);
+    const crashOutcome = await crashPromise;
+    assert.equal(crashOutcome.crashed, true);
+    assert.equal(crashOutcome.reason, 'host_crash_log');
+    assert.ok(crashOutcome.crashLogPath.includes(path.join('app', 'electron-userdata', 'logs')));
+
+    // 9. CLI --help includes --setup / --install-launcher / --remove-launcher / --watch
+    const helpText = await new Promise((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [path.resolve(process.cwd(), 'bin', 'dsh-plugin-bisect.mjs'), '--help'],
+        (err, stdout) => (err ? reject(err) : resolve(stdout)),
+      );
+    });
+    assert.match(helpText, /--setup/);
+    assert.match(helpText, /--install-launcher/);
+    assert.match(helpText, /--remove-launcher/);
+    assert.match(helpText, /--watch/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+

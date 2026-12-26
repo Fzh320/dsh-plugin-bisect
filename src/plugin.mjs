@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -5,43 +6,126 @@ import {
   detectDshProfile,
   discoverBundlePlugins,
   findLatestBackup,
+  openSetupUi,
   restoreLatestBackup,
 } from './guard-cli.mjs';
 import {
   createGuardLauncher,
+  detectDshLaunchCandidates,
   getGuardLauncherStatus,
   removeGuardLauncher,
 } from './launcher.mjs';
 import { isSelfBisectPlugin, mergeProfilePlugins, parseCordisPatch } from './patch-parser.mjs';
-import fs from 'node:fs';
+import {
+  getWatchdogStatus,
+  readGuardConfig,
+  setGuardEnabled,
+  spawnWatchdogSidecar,
+} from './watchdog.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CLI_PATH = path.resolve(__dirname, '..', 'bin', 'dsh-plugin-bisect.mjs');
 
 export const name = 'dsh-plugin-bisect';
+export const inject = ['connection'];
+
+function jsonResponse(payload, status = 200) {
+  return Response.json(payload, {
+    status,
+    headers: { 'Cache-Control': 'no-store' },
+  });
+}
 
 /**
  * Creates safe, opt-in action handlers for the DSH plugin layer.
- * Nothing touches the filesystem or shortcuts automatically on load.
+ * When bottom-left Guard is enabled, launches the detached plain-Node session watchdog.
  */
 export function createPluginActions(config = {}) {
   const target = detectDshProfile({
     dshHome: config.dshHome,
     profile: config.profile,
   });
+  const detectedCandidates = detectDshLaunchCandidates({
+    platform: config.platform || process.platform,
+    dshHome: target.dshHome,
+  });
+  const resolvedLaunchCmd =
+    config.launchCmd ||
+    process.env.DSH_LAUNCH_CMD ||
+    detectedCandidates[0]?.cmd ||
+    'dsh';
+
   const baseLauncherOptions = {
     platform: config.platform || process.platform,
     outDir: config.outDir,
     dshHome: target.dshHome,
     profile: target.profile,
-    launchCmd: config.launchCmd || 'dsh',
+    launchCmd: resolvedLaunchCmd,
     cliPath: config.cliPath || DEFAULT_CLI_PATH,
     useDirectCli: config.useDirectCli !== false,
     useUi: config.useUi !== false,
     lang: config.lang || 'zh',
   };
+  const targetPid = Number.isInteger(config.watchTargetPid) ? config.watchTargetPid : process.pid;
 
-  return {
+  const actions = {
+    getGuardState() {
+      return getWatchdogStatus(target.dshHome);
+    },
+
+    toggleGuard(enabled) {
+      const nextEnabled =
+        typeof enabled === 'boolean' ? enabled : !readGuardConfig(target.dshHome).enabled;
+      const saved = setGuardEnabled(target.dshHome, nextEnabled, { profile: target.profile });
+      let spawnInfo = null;
+      let spawnError = '';
+      if (nextEnabled) {
+        try {
+          spawnInfo = spawnWatchdogSidecar({
+            dshHome: target.dshHome,
+            profile: target.profile,
+            targetPid,
+            lang: baseLauncherOptions.lang,
+            cliPath: baseLauncherOptions.cliPath,
+            launchCmd: baseLauncherOptions.launchCmd,
+            spawnFn: config.spawnFn,
+          });
+        } catch (err) {
+          spawnError = err?.message ? String(err.message) : 'spawn_failed';
+        }
+      }
+      const status = getWatchdogStatus(target.dshHome) || saved;
+      return {
+        ...status,
+        ...(spawnInfo ? { spawned: Boolean(spawnInfo.spawned), spawnReason: spawnInfo.reason || '' } : {}),
+        ...(spawnError ? { spawnError } : {}),
+      };
+    },
+
+    enableGuard() {
+      return actions.toggleGuard(true);
+    },
+
+    disableGuard() {
+      return actions.toggleGuard(false);
+    },
+
+    ensureWatchdogIfEnabled() {
+      const cfg = readGuardConfig(target.dshHome);
+      if (!cfg.enabled) {
+        return { spawned: false, reason: 'disabled' };
+      }
+      return spawnWatchdogSidecar({
+        dshHome: target.dshHome,
+        profile: target.profile,
+        targetPid,
+        lang: baseLauncherOptions.lang,
+        cliPath: baseLauncherOptions.cliPath,
+        launchCmd: baseLauncherOptions.launchCmd,
+        spawnFn: config.spawnFn,
+      });
+    },
+
     getStatus() {
       const hasPatch = fs.existsSync(target.patchPath);
       const parsed = hasPatch
@@ -55,6 +139,7 @@ export function createPluginActions(config = {}) {
       const activeCount = merged.filter((p) => !p.disabled && !isSelfBisectPlugin(p)).length;
       const latestBackup = findLatestBackup(target.profileDir);
       const launcher = getGuardLauncherStatus(baseLauncherOptions);
+      const guard = getWatchdogStatus(target.dshHome);
 
       return {
         dshHome: target.dshHome,
@@ -64,6 +149,7 @@ export function createPluginActions(config = {}) {
         bundlePluginCount: bundlePlugins.length,
         latestBackup: latestBackup ? latestBackup.name : null,
         launcher,
+        guard,
       };
     },
 
@@ -73,6 +159,19 @@ export function createPluginActions(config = {}) {
 
     removeLauncher(overrides = {}) {
       return removeGuardLauncher({ ...baseLauncherOptions, ...overrides });
+    },
+
+    openSetupUi(overrides = {}) {
+      return openSetupUi({
+        dshHome: target.dshHome,
+        profile: target.profile,
+        outDir: baseLauncherOptions.outDir,
+        launchCmd: typeof baseLauncherOptions.launchCmd === 'string' ? baseLauncherOptions.launchCmd : '',
+        lang: baseLauncherOptions.lang,
+        platform: baseLauncherOptions.platform,
+        openBrowser: overrides.openBrowser ?? true,
+        ...overrides,
+      });
     },
 
     createBackup() {
@@ -87,17 +186,78 @@ export function createPluginActions(config = {}) {
       return restoreLatestBackup(target.profileDir);
     },
   };
+
+  return actions;
 }
 
 /**
  * Cordis / DSH plugin entry point.
- * Registers non-destructive opt-in guard actions without modifying DSH core
- * or creating shortcuts automatically.
+ * Registers HTTP routes for the bottom-left Guard toggle button, starts the detached
+ * parallel watchdog if enabled, and exposes guard actions on the Cordis context.
  */
 export function apply(ctx, config = {}) {
   const actions = createPluginActions(config);
   if (ctx && typeof ctx.provide === 'function') {
     ctx.provide('dshPluginBisect', actions);
   }
+
+  // Start session-bound parallel watchdog automatically if Guard switch is ON
+  try {
+    actions.ensureWatchdogIfEnabled();
+  } catch {
+    // non-fatal if host environment forbids spawn
+  }
+
+  // Mount HTTP endpoints used by client.js (`sidebar.footer.action` Guard switch)
+  const routeDisposers = [];
+  const mountRoute = (routeDef) => {
+    if (!ctx?.connection?.fetch || typeof ctx.connection.fetch.register !== 'function') return;
+    const registerFn = () => ctx.connection.fetch.register(routeDef);
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(registerFn);
+    } else {
+      const d = registerFn();
+      if (typeof d === 'function') routeDisposers.push(d);
+    }
+  };
+
+  mountRoute({
+    path: '/api/dsh-bisect.status',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: async () => jsonResponse(actions.getGuardState()),
+  });
+
+  mountRoute({
+    path: '/api/dsh-bisect.toggle',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {
+        body = {};
+      }
+      const next =
+        typeof body?.enabled === 'boolean' ? actions.toggleGuard(body.enabled) : actions.toggleGuard();
+      return jsonResponse(next);
+    },
+  });
+
+  if (ctx && typeof ctx.command === 'function') {
+    try {
+      const cmd = ctx.command('bisect.setup', '打开 dsh-plugin-bisect 启动入口配置页');
+      if (cmd && typeof cmd.action === 'function') {
+        cmd.action(async () => {
+          const ui = await actions.openSetupUi({ openBrowser: true });
+          return `Guard setup UI opened at ${ui.url}`;
+        });
+      }
+    } catch {
+      // ignore if host exposes a different command signature
+    }
+  }
+
   return actions;
 }
