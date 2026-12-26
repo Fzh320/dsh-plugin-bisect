@@ -687,7 +687,7 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
   // 1. cordis.patch.yml points to dsh-plugin-bisect/plugin matching package.json exports
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.4.2');
+  assert.equal(pkgJson.version, '0.4.3');
   assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
 
@@ -1103,19 +1103,16 @@ test('v0.4.0 setup UI: real disk guard launcher install/remove, candidate detect
     assert.equal(removedState.launcher.exists, false);
     assert.equal(fs.existsSync(launcherPath), false);
 
-    // 7. Plugin apply() exposes openSetupUi and safely tolerates Cordis command hook
-    let registeredCmd = '';
+    // 7. Plugin apply() exposes openSetupUi and does not touch ctx.command (Cordis throws on un-injected service access)
     const actions = applyBisectPlugin(
       {
         provide() {},
-        command(cmdName) {
-          registeredCmd = cmdName;
-          return { action() {} };
+        get command() {
+          throw new Error('cannot get property "command" without inject');
         },
       },
       { dshHome, profile: 'web', outDir, platform: 'linux' },
     );
-    assert.equal(registeredCmd, 'bisect.setup');
     const pluginUi = await actions.openSetupUi({ openBrowser: false });
     assert.match(pluginUi.url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
     await pluginUi.close();

@@ -245,19 +245,5 @@ export function apply(ctx, config = {}) {
     },
   });
 
-  if (ctx && typeof ctx.command === 'function') {
-    try {
-      const cmd = ctx.command('bisect.setup', '打开 dsh-plugin-bisect 启动入口配置页');
-      if (cmd && typeof cmd.action === 'function') {
-        cmd.action(async () => {
-          const ui = await actions.openSetupUi({ openBrowser: true });
-          return `Guard setup UI opened at ${ui.url}`;
-        });
-      }
-    } catch {
-      // ignore if host exposes a different command signature
-    }
-  }
-
   return actions;
 }

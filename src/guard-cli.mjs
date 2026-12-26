@@ -1471,7 +1471,7 @@ export async function openSetupUi({
     platform,
     openBrowser,
     cliPath: CLI_ENTRY_PATH,
-    version: '0.4.2',
+    version: '0.4.3',
     getDoctorSummary: () =>
       runDoctor({ dshHome: target.dshHome, profile: target.profile, lang }),
     buildLauncherPreview: (opts) => buildGuardLauncherSpec(opts),
