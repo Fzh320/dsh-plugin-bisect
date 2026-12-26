@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import {
   buildGuardLauncherSpec,
@@ -147,7 +148,7 @@ export function renderSetupDialogHtml({
       flex-direction: column;
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 14px;
+      border-radius: 18px;
       box-shadow: var(--shadow);
       overflow: hidden;
     }
@@ -227,7 +228,7 @@ export function renderSetupDialogHtml({
       display: inline-flex;
       padding: 2px;
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: 10px;
       background: var(--subtle);
     }
     .seg-btn {
@@ -235,7 +236,7 @@ export function renderSetupDialogHtml({
       border: none;
       background: transparent;
       padding: 4px 10px;
-      border-radius: 6px;
+      border-radius: 8px;
       font-size: 12px;
       font-weight: 500;
       color: var(--ink-muted);
@@ -257,7 +258,7 @@ export function renderSetupDialogHtml({
       width: 100%;
       padding: 8px 11px;
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: 10px;
       background: var(--subtle);
       color: var(--ink);
       font-family: var(--mono);
@@ -279,7 +280,7 @@ export function renderSetupDialogHtml({
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--ink-secondary);
-      border-radius: 6px;
+      border-radius: 8px;
       padding: 4px 9px;
       font-size: 11.5px;
       cursor: pointer;
@@ -296,7 +297,7 @@ export function renderSetupDialogHtml({
     .guard-card {
       padding: 10px 12px;
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: 12px;
       background: var(--subtle);
       display: grid;
       gap: 7px;
@@ -309,7 +310,7 @@ export function renderSetupDialogHtml({
     .feedback {
       margin-top: 14px;
       padding: 10px 12px;
-      border-radius: 8px;
+      border-radius: 10px;
       border: 1px solid var(--emerald-border);
       background: var(--emerald-bg);
       color: var(--emerald-text);
@@ -324,7 +325,7 @@ export function renderSetupDialogHtml({
     .preview-box {
       margin-top: 10px;
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: 10px;
       background: var(--subtle);
       overflow: hidden;
     }
@@ -369,7 +370,7 @@ export function renderSetupDialogHtml({
       appearance: none;
       cursor: pointer;
       padding: 8px 14px;
-      border-radius: 8px;
+      border-radius: 10px;
       font-family: var(--sans);
       font-size: 13px;
       font-weight: 500;
@@ -396,7 +397,6 @@ export function renderSetupDialogHtml({
     const lang = BOOT.lang === 'en' ? 'en' : 'zh';
     const zh = {
       title: '启动入口与守护配置',
-      subtitle: '不修改原程序，只在需要时创建独立的防崩启动入口；平时正常启动，崩溃时自动弹出修复窗口。',
       sProfile: '配置集',
       sPlugins: '插件 / 备份',
       sLauncher: '入口状态',
@@ -408,17 +408,12 @@ export function renderSetupDialogHtml({
       platformLabel: '系统平台',
       cmdLabel: 'DSH 启动命令或程序路径',
       outLabel: '保存位置（默认桌面）',
-      uiToggle: '崩溃时弹出修复窗口',
       guardEnableToggle: '启用并行防崩守护（默认关闭，需手动开启）',
-      autoStartToggle: '随系统启动后台守护（可选，默认不勾选）',
+      autoStartToggle: '开机自启',
       autoStartHint: '说明：防崩守护默认关闭，首次开启前会先征求你的同意；开机自启默认不勾选。保存后可随时在此更改。',
       consentRequired: '请先在主界面完成首次防崩守护同意弹窗，再修改此处的守护设置。',
-      targetPrefix: '目标路径：',
-      btnCreate: '创建 / 更新入口',
-      btnRemove: '移除入口',
       btnRestore: '恢复备份',
       btnTestPopup: '预览弹窗',
-      btnCleanup: '一键清理',
       btnClose: '完成',
       closedTitle: '设置已关闭',
       closedSub: '你可以关闭此窗口。',
@@ -427,7 +422,6 @@ export function renderSetupDialogHtml({
     };
     const en = {
       title: 'Guard Launcher Setup',
-      subtitle: 'Leaves DSH intact and creates a safe launcher shortcut. Passes through normally unless a crash happens.',
       sProfile: 'Profile',
       sPlugins: 'Plugins / Backup',
       sLauncher: 'Launcher',
@@ -439,17 +433,12 @@ export function renderSetupDialogHtml({
       platformLabel: 'Platform',
       cmdLabel: 'DSH command or executable path',
       outLabel: 'Save folder (defaults to Desktop)',
-      uiToggle: 'Show recovery window when a crash happens',
       guardEnableToggle: 'Enable parallel Crash Guard (off by default, opt-in)',
-      autoStartToggle: 'Start Crash Guard automatically on login (optional, unchecked by default)',
+      autoStartToggle: 'Start automatically on login',
       autoStartHint: 'Note: Crash Guard is off by default and asks for your consent before being enabled. Login auto-start is unchecked by default and can be changed here anytime.',
       consentRequired: 'Please answer the first-run Crash Guard consent dialog in the main window before changing Guard settings here.',
-      targetPrefix: 'File: ',
-      btnCreate: 'Create / Update',
-      btnRemove: 'Remove',
       btnRestore: 'Restore Backup',
       btnTestPopup: 'Preview Popup',
-      btnCleanup: 'Clean up',
       btnClose: 'Done',
       closedTitle: 'Setup closed',
       closedSub: 'You may close this window.',
@@ -458,7 +447,7 @@ export function renderSetupDialogHtml({
     };
     let form = {
       langPreference: state.langPreference || 'auto',
-      platform: state.platform || 'win32',
+      platform: state.platform || '',
       launchCmd: state.launchCmd || 'dsh web',
       outDir: state.outDir || '',
       useUi: state.useUi !== false,
@@ -476,6 +465,9 @@ export function renderSetupDialogHtml({
     }
 
     function tryCloseWindow() {
+      if (window.bisectShell && window.bisectShell.isShell && typeof window.bisectShell.close === 'function') {
+        try { window.bisectShell.close(); return; } catch {}
+      }
       try { window.open('', '_self'); } catch {}
       try { window.close(); } catch {}
       setTimeout(() => { try { window.close(); } catch {} }, 80);
@@ -542,7 +534,6 @@ export function renderSetupDialogHtml({
       const launcher = state.launcher || {};
       const candidates = state.candidates || [];
       const feedback = state.feedback || null;
-      const preview = state.preview || {};
 
       const candHtml = candidates.map((c, idx) =>
         '<button type="button" class="cand-btn" data-cand="' + idx + '">' +
@@ -557,7 +548,6 @@ export function renderSetupDialogHtml({
       el.innerHTML =
         cardHead +
         '<section class="body">' +
-          '<p class="subhint" style="margin-top:0">' + esc(t.subtitle) + '</p>' +
           '<div class="summary">' +
             '<div><div class="stat-label">' + esc(t.sProfile) + '</div><div class="stat-val">' + esc(doctor.profile || 'web') + '</div></div>' +
             '<div><div class="stat-label">' + esc(t.sPlugins) + '</div><div class="stat-val">' + esc((doctor.activePluginCount ?? 0) + ' ' + t.pluginsUnit + ' / ' + (doctor.latestBackupName || t.noBackup)) + '</div></div>' +
@@ -578,12 +568,7 @@ export function renderSetupDialogHtml({
             '</div>' +
             '<div class="row-between">' +
               '<span style="font-size:12px;font-weight:500;color:var(--ink-secondary)">' + esc(t.platformLabel) + '</span>' +
-              '<div class="segmented" role="group" aria-label="' + esc(t.platformLabel) + '">' +
-                ['win32', 'darwin', 'linux'].map((p) => {
-                  const lbl = p === 'win32' ? 'Windows' : p === 'darwin' ? 'macOS' : 'Linux';
-                  return '<button type="button" class="seg-btn ' + (form.platform === p ? 'active' : '') + '" data-plat="' + p + '">' + lbl + '</button>';
-                }).join('') +
-              '</div>' +
+              '<span style="font-size:12px;font-weight:600">' + esc(form.platform === 'win32' ? 'Windows' : form.platform === 'darwin' ? 'macOS' : form.platform === 'linux' ? 'Linux' : (state.platform || '')) + '</span>' +
             '</div>' +
             '<div class="field">' +
               '<label for="launchCmdInput">' + esc(t.cmdLabel) + '</label>' +
@@ -603,29 +588,18 @@ export function renderSetupDialogHtml({
                 '<input id="autoStartCheck" type="checkbox" ' + (form.autoStart ? 'checked' : '') + (state.consentPending ? ' disabled' : '') + ' />' +
                 '<span>' + esc(t.autoStartToggle) + '</span>' +
               '</label>' +
-              '<label class="checkbox-row">' +
-                '<input id="useUiCheck" type="checkbox" ' + (form.useUi ? 'checked' : '') + ' />' +
-                '<span>' + esc(t.uiToggle) + '</span>' +
-              '</label>' +
               '<div class="guard-hint">' + esc(state.consentPending ? t.consentRequired : t.autoStartHint) + '</div>' +
             '</div>' +
           '</div>' +
-          (feedback ? '<div class="feedback ' + (feedback.ok ? '' : 'err') + '">' + esc(feedback.message) + '</div>' : '') +
-          '<div class="preview-box">' +
-            '<div class="preview-head">' + esc(t.targetPrefix + (preview.filePath || launcher.filePath || '')) + '</div>' +
-            '<pre class="preview-code">' + esc(preview.contents || '') + '</pre>' +
-          '</div>' +
+          (feedback && !feedback.ok ? '<div class="feedback err">' + esc(feedback.message) + '</div>' : '') +
         '</section>' +
         '<footer class="footer">' +
           '<div class="btn-group">' +
             '<button type="button" class="btn btn-ghost" id="btnClose">' + esc(t.btnClose) + '</button>' +
-            '<button type="button" class="btn btn-ghost" id="btnCleanup">' + esc(t.btnCleanup) + '</button>' +
-            '<button type="button" class="btn btn-secondary" id="btnRestore"' + (doctor.latestBackupName ? '' : ' disabled') + '>' + esc(t.btnRestore) + '</button>' +
-            '<button type="button" class="btn btn-secondary" id="btnTestPopup">' + esc(t.btnTestPopup) + '</button>' +
           '</div>' +
           '<div class="btn-group">' +
-            '<button type="button" class="btn btn-secondary" id="btnRemove"' + (launcher.exists && launcher.managedByBisect ? '' : ' disabled') + '>' + esc(t.btnRemove) + '</button>' +
-            '<button type="button" class="btn btn-primary" id="btnCreate">' + esc(t.btnCreate) + '</button>' +
+            '<button type="button" class="btn btn-secondary" id="btnRestore"' + (doctor.latestBackupName ? '' : ' disabled') + '>' + esc(t.btnRestore) + '</button>' +
+            '<button type="button" class="btn btn-secondary" id="btnTestPopup">' + esc(t.btnTestPopup) + '</button>' +
           '</div>' +
         '</footer>';
 
@@ -633,7 +607,6 @@ export function renderSetupDialogHtml({
       const outInput = document.getElementById('outDirInput');
       const guardCheck = document.getElementById('guardEnabledCheck');
       const autoStartCheck = document.getElementById('autoStartCheck');
-      const uiCheck = document.getElementById('useUiCheck');
 
       if (launchInput) launchInput.oninput = (e) => { form.launchCmd = e.target.value; };
       if (outInput) outInput.oninput = (e) => { form.outDir = e.target.value; };
@@ -645,20 +618,10 @@ export function renderSetupDialogHtml({
         form.autoStart = e.target.checked;
         callApi('/api/guard-settings', { enabled: form.guardEnabled, autoStart: form.autoStart, platform: form.platform });
       };
-      if (uiCheck) uiCheck.onchange = (e) => {
-        form.useUi = e.target.checked;
-        callApi('/api/preview', form);
-      };
 
       el.querySelectorAll('[data-lang]').forEach((btn) => {
         btn.onclick = () => {
           form.langPreference = btn.getAttribute('data-lang') || 'auto';
-          callApi('/api/preview', form);
-        };
-      });
-      el.querySelectorAll('[data-plat]').forEach((btn) => {
-        btn.onclick = () => {
-          form.platform = btn.getAttribute('data-plat');
           callApi('/api/preview', form);
         };
       });
@@ -672,10 +635,7 @@ export function renderSetupDialogHtml({
         };
       });
 
-      document.getElementById('btnCreate').onclick = () => callApi('/api/install-launcher', form);
-      document.getElementById('btnRemove').onclick = () => callApi('/api/remove-launcher', form);
       document.getElementById('btnRestore').onclick = () => callApi('/api/restore', form);
-      document.getElementById('btnCleanup').onclick = () => callApi('/api/cleanup', { platform: form.platform });
       document.getElementById('btnTestPopup').onclick = () => callApi('/api/preview-recovery', {});
       document.getElementById('btnClose').onclick = async () => {
         await fetch('/api/close', { method: 'POST', headers: { 'X-Bisect-Token': BOOT.token } });
@@ -721,14 +681,14 @@ export async function startSetupUiServer({
   platform = process.platform,
   openBrowser = true,
   cliPath,
-  version = '0.4.9',
+  version = '0.5.0',
   getDoctorSummary,
   buildLauncherPreview = buildGuardLauncherSpec,
   onRestoreBackup,
   onOpenRecoveryPreview,
 } = {}) {
   const token = crypto.randomBytes(16).toString('hex');
-  const resolvedPlatform = normalizePlatform(platform);
+  const resolvedPlatform = normalizePlatform(process.platform);
   const candidates = detectDshLaunchCandidates({ platform: resolvedPlatform, dshHome });
   const initialCmd =
     launchCmd ||
@@ -896,7 +856,6 @@ export async function startSetupUiServer({
 
     if (req.method === 'POST' && reqPath === '/api/preview') {
       const body = await readBody(req);
-      if (body.platform) currentPrefs.platform = normalizePlatform(body.platform);
       if (typeof body.launchCmd === 'string') currentPrefs.launchCmd = body.launchCmd;
       if (typeof body.outDir === 'string') currentPrefs.outDir = body.outDir;
       if (typeof body.useUi === 'boolean') currentPrefs.useUi = body.useUi;
@@ -913,7 +872,6 @@ export async function startSetupUiServer({
 
     if (req.method === 'POST' && reqPath === '/api/guard-settings') {
       const body = await readBody(req);
-      if (body.platform) currentPrefs.platform = normalizePlatform(body.platform);
       const activeLang = resolveActiveLang();
       const targetProfile = (getDoctorSummary ? getDoctorSummary().profile : null) || profile || 'web';
       const allowOsWrite = Boolean(autoStartDir) || !process.env.NODE_TEST_CONTEXT;
@@ -979,7 +937,6 @@ export async function startSetupUiServer({
 
     if (req.method === 'POST' && reqPath === '/api/install-launcher') {
       const body = await readBody(req);
-      if (body.platform) currentPrefs.platform = normalizePlatform(body.platform);
       if (typeof body.launchCmd === 'string' && body.launchCmd.trim()) {
         currentPrefs.launchCmd = body.launchCmd.trim();
       }
@@ -1030,7 +987,6 @@ export async function startSetupUiServer({
 
     if (req.method === 'POST' && reqPath === '/api/remove-launcher') {
       const body = await readBody(req);
-      if (body.platform) currentPrefs.platform = normalizePlatform(body.platform);
       if (typeof body.outDir === 'string' && body.outDir.trim()) {
         currentPrefs.outDir = body.outDir.trim();
       }
@@ -1064,7 +1020,6 @@ export async function startSetupUiServer({
 
     if (req.method === 'POST' && reqPath === '/api/cleanup') {
       const body = await readBody(req);
-      if (body.platform) currentPrefs.platform = normalizePlatform(body.platform);
       const activeLang = resolveActiveLang();
       const doctor = getDoctorSummary ? getDoctorSummary() : { profile: profile || 'web' };
       const res = runCleanup({
@@ -1146,8 +1101,16 @@ export async function startSetupUiServer({
   const addr = server.address();
   const url = `http://127.0.0.1:${addr.port}/`;
 
+  const windowOptions = {
+    preferElectronShell: true,
+    frame: true,
+    toFront: true,
+    windowWidth: 600,
+    windowHeight: 500,
+    userDataDir: path.join(os.tmpdir(), 'dsh-bisect-setup-window'),
+  };
   if (openBrowser) {
-    openLocalUrl(url, { windowWidth: 600, windowHeight: 500 });
+    openLocalUrl(url, windowOptions);
   }
 
   return {
@@ -1156,6 +1119,9 @@ export async function startSetupUiServer({
     token,
     getState: computeState,
     waitForClose: () => actionPromise,
+    focus: () => {
+      try { openLocalUrl(url, windowOptions); } catch {}
+    },
     close: () =>
       new Promise((resolve) => {
         resolveAction({ action: 'closed' });

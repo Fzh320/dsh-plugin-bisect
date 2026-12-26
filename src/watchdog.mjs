@@ -191,6 +191,83 @@ export function readGuardConfig(dshHome) {
   }
 }
 
+const ATOMIC_RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100, 150, 200, 250, 300];
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {}
+  }
+}
+
+function isRetryableRenameError(err) {
+  const code = err && err.code;
+  return code === 'EBUSY' || code === 'EPERM' || code === 'EACCES' || code === 'ENOTEMPTY';
+}
+
+function renameWithRetry(tmpPath, filePath) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= ATOMIC_RENAME_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      return;
+    } catch (err) {
+      lastError = err;
+      if (!isRetryableRenameError(err) || attempt >= ATOMIC_RENAME_RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      sleepSync(ATOMIC_RENAME_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+  throw lastError;
+}
+
+function cleanupStaleAtomicTemps(filePath) {
+  try {
+    const dir = path.dirname(filePath);
+    const prefix = `${path.basename(filePath)}.`;
+    const now = Date.now();
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (now - stat.mtimeMs > 10 * 60 * 1000) fs.unlinkSync(fullPath);
+      } catch {}
+    }
+  } catch {}
+}
+
+/**
+ * Replaces a JSON file atomically without ever deleting the previous valid copy
+ * first. On Windows a rename over a file another process is reading can fail
+ * transiently with EBUSY/EPERM; retry with backoff while keeping the old file
+ * intact. If every retry fails, only our temp file is removed and the caller
+ * still sees the previous valid configuration.
+ */
+function writeJsonAtomic(filePath, value) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, 'wx');
+    fs.writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+    try { fs.fsyncSync(fd); } catch {}
+    fs.closeSync(fd);
+    fd = null;
+    renameWithRetry(tmpPath, filePath);
+    cleanupStaleAtomicTemps(filePath);
+  } catch (err) {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
 export function writeGuardConfig(dshHome, patch = {}) {
   const prev = readGuardConfig(dshHome);
   const next = {
@@ -201,29 +278,8 @@ export function writeGuardConfig(dshHome, patch = {}) {
       : {}),
     updatedAt: new Date().toISOString(),
   };
-  fs.mkdirSync(dshHome, { recursive: true });
-  const filePath = getGuardConfigPath(dshHome);
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-  try {
-    fs.renameSync(tmpPath, filePath);
-  } catch {
-    try { fs.unlinkSync(filePath); } catch {}
-    fs.renameSync(tmpPath, filePath);
-  }
+  writeJsonAtomic(getGuardConfigPath(dshHome), next);
   return next;
-}
-
-function writeJsonAtomic(filePath, value) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-  try {
-    fs.renameSync(tmpPath, filePath);
-  } catch {
-    try { fs.unlinkSync(filePath); } catch {}
-    fs.renameSync(tmpPath, filePath);
-  }
 }
 
 export function isPidAlive(pid) {
@@ -459,7 +515,7 @@ export function getWatchdogStatus(dshHome) {
 }
 
 /** Reads a process command line for identity verification; '' when unavailable. */
-function queryProcessCommandLine(pid, { platform = process.platform, spawnSyncFn = spawnSync } = {}) {
+export function queryProcessCommandLine(pid, { platform = process.platform, spawnSyncFn = spawnSync } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) return '';
   try {
     if (platform === 'win32') {
@@ -490,15 +546,63 @@ function queryProcessCommandLine(pid, { platform = process.platform, spawnSyncFn
  * profile/DSH home. Used before terminating a recorded watchdog PID so a reused
  * PID belonging to an unrelated process is never killed.
  */
+export function readFlagValue(commandLine, flag) {
+  const text = String(commandLine || '');
+  const idx = text.toLowerCase().lastIndexOf(String(flag).toLowerCase());
+  if (idx < 0) return '';
+  let rest = text.slice(idx + String(flag).length).trimStart();
+  if (rest.startsWith('=')) rest = rest.slice(1).trimStart();
+  if (!rest) return '';
+  if (rest.startsWith('"')) {
+    const end = rest.indexOf('"', 1);
+    return end > 0 ? rest.slice(1, end) : '';
+  }
+  if (rest.startsWith("'")) {
+    const end = rest.indexOf("'", 1);
+    return end > 0 ? rest.slice(1, end) : '';
+  }
+  return rest.split(/\s+/)[0] || '';
+}
+
+function normalizeIdentityPath(value) {
+  let text = String(value || '').trim();
+  if (text.startsWith('"') && text.endsWith('"')) text = text.slice(1, -1);
+  if (text.startsWith("'") && text.endsWith("'")) text = text.slice(1, -1);
+  text = text.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (/^[a-zA-Z]:\//.test(text)) text = text.toLowerCase();
+  return text;
+}
+
 export function isOwnWatchdogProcess(
   pid,
-  { dshHome = '', profile = '', platform = process.platform, spawnSyncFn = spawnSync } = {},
+  {
+    dshHome = '',
+    profile = '',
+    expectedStartedAt = null,
+    platform = process.platform,
+    spawnSyncFn = spawnSync,
+    queryStartTimeFn = getProcessStartTimeMs,
+    isAliveFn = isPidAlive,
+  } = {},
 ) {
-  const text = queryProcessCommandLine(pid, { platform, spawnSyncFn }).toLowerCase();
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || !isAliveFn(pid)) return false;
+  const cmd = queryProcessCommandLine(pid, { platform, spawnSyncFn });
+  const text = cmd.toLowerCase();
   if (!text) return false;
   if (!text.includes('dsh-plugin-bisect') || !text.includes('--watch')) return false;
-  if (dshHome && !text.includes(String(dshHome).toLowerCase())) return false;
-  if (profile && !text.includes(String(profile).toLowerCase())) return false;
+  if (dshHome) {
+    const actualHome = normalizeIdentityPath(readFlagValue(cmd, '--dsh-home'));
+    if (!actualHome || actualHome !== normalizeIdentityPath(dshHome)) return false;
+  }
+  if (profile) {
+    const actualProfile = readFlagValue(cmd, '--profile').toLowerCase();
+    if (!actualProfile || actualProfile !== String(profile).toLowerCase()) return false;
+  }
+  if (Number.isFinite(expectedStartedAt)) {
+    const actualStarted = queryStartTimeFn(pid, { platform });
+    if (!Number.isFinite(actualStarted)) return false;
+    if (Math.abs(actualStarted - expectedStartedAt) > 3000) return false;
+  }
   return true;
 }
 
@@ -507,13 +611,21 @@ export function terminateOwnWatchdog(
   {
     dshHome = '',
     profile = '',
+    expectedStartedAt = null,
     platform = process.platform,
     spawnSyncFn = spawnSync,
     isOwnWatchdogFn = isOwnWatchdogProcess,
   } = {},
 ) {
   if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || !isPidAlive(pid)) return false;
-  if (!isOwnWatchdogFn(pid, { dshHome, profile, platform, spawnSyncFn })) return false;
+  const verify = () =>
+    Boolean(
+      isOwnWatchdogFn(pid, { dshHome, profile, expectedStartedAt, platform, spawnSyncFn }),
+    );
+  // Confirm identity, then confirm again immediately before asking the OS to stop
+  // it, so a reused PID or a process that changed role is never killed.
+  if (!verify()) return false;
+  if (!isPidAlive(pid) || !verify()) return false;
   try {
     return terminatePidCleanly(pid, { platform });
   } catch {
@@ -616,6 +728,20 @@ export function completeFirstRunConsent(
   } = {},
 ) {
   const prev = readGuardConfig(dshHome);
+  // The first-run consent is a one-shot transition. Repeated or concurrent
+  // submissions after it has resolved must not rewrite user settings or spawn
+  // another watchdog.
+  if (!prev.consentPending) {
+    return {
+      ...prev,
+      ok: false,
+      outcome: 'already_resolved',
+      accepted: Boolean(prev.consentAcknowledgedAt),
+    };
+  }
+  if (typeof accepted !== 'boolean' || typeof enableGuard !== 'boolean' || typeof autoStart !== 'boolean') {
+    return { ...prev, ok: false, outcome: 'invalid_request' };
+  }
   const targetProfile = profile || prev.profile || 'web';
   const wantGuard = Boolean(accepted && enableGuard);
   const wantAutoStart = Boolean(accepted && autoStart && wantGuard);
@@ -646,7 +772,7 @@ export function completeFirstRunConsent(
   try {
     setGuardEnabledFn(dshHome, wantGuard, { profile: targetProfile });
   } catch {}
-  return writeGuardConfig(dshHome, {
+  const saved = writeGuardConfig(dshHome, {
     enabled: wantGuard,
     autoStart: wantAutoStart,
     firstRunInitialized: true,
@@ -657,11 +783,12 @@ export function completeFirstRunConsent(
     profile: targetProfile,
     ...(wantGuard ? {} : { watchPid: null, targetPid: null, targetStartedAt: null }),
   });
+  return { ...saved, ok: true, outcome: accepted ? 'accepted' : 'declined' };
 }
 
 export function terminatePidCleanly(
   pid,
-  { killFn = process.kill, spawnFn = spawn, platform = process.platform } = {},
+  { killFn = process.kill, spawnFn = spawn, platform = process.platform, tree = true } = {},
 ) {
   if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
     return false;
@@ -675,11 +802,15 @@ export function terminatePidCleanly(
   }
   if (platform === 'win32' && killFn === process.kill) {
     try {
-      const killer = spawnFn('taskkill', ['/PID', String(pid), '/T', '/F'], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      });
+      const killer = spawnFn(
+        'taskkill',
+        tree ? ['/PID', String(pid), '/T', '/F'] : ['/PID', String(pid), '/F'],
+        {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        },
+      );
       if (typeof killer?.on === 'function') killer.on('error', () => {});
       if (typeof killer?.unref === 'function') killer.unref();
       signaled = true;
@@ -698,7 +829,12 @@ export function setGuardEnabled(dshHome, enabled, { profile = 'web', platform = 
   const prev = readGuardConfig(dshHome);
   const nextEnabled = Boolean(enabled);
   if (!nextEnabled && prev.watchPid) {
-    terminateOwnWatchdog(prev.watchPid, { dshHome, profile: prev.profile || profile, platform });
+    terminateOwnWatchdog(prev.watchPid, {
+      dshHome,
+      profile: prev.profile || profile,
+      expectedStartedAt: prev.watchStartedAt,
+      platform,
+    });
   }
   const saved = writeGuardConfig(dshHome, {
     enabled: nextEnabled,
@@ -779,17 +915,29 @@ export function spawnWatchdogSidecar({
     return { spawned: false, reason: 'disabled' };
   }
 
-  // Prevent zombie watchers accumulation: cleanly terminate previous watcher if host changed
+  // Prevent zombie watchers accumulation: cleanly terminate previous watcher if host changed.
+  // Identity is verified before trusting or stopping the recorded PID.
   if (cfg.watchPid && isPidAlive(cfg.watchPid)) {
-    if (cfg.targetPid === targetPid && targetPid > 0) {
+    const verifiedOld = Boolean(
+      isOwnWatchdogFn(cfg.watchPid, {
+        dshHome,
+        profile: cfg.profile || profile,
+        expectedStartedAt: cfg.watchStartedAt,
+        platform,
+      }),
+    );
+    if (cfg.targetPid === targetPid && targetPid > 0 && verifiedOld) {
       return { spawned: false, reason: 'already_running', watchPid: cfg.watchPid };
     }
-    terminateOwnWatchdog(cfg.watchPid, {
-      dshHome,
-      profile: cfg.profile || profile,
-      platform,
-      isOwnWatchdogFn,
-    });
+    if (verifiedOld && cfg.targetPid !== targetPid) {
+      terminateOwnWatchdog(cfg.watchPid, {
+        dshHome,
+        profile: cfg.profile || profile,
+        expectedStartedAt: cfg.watchStartedAt,
+        platform,
+        isOwnWatchdogFn,
+      });
+    }
   }
 
   const resolvedTargetStartedAt =
@@ -844,11 +992,17 @@ export function spawnWatchdogSidecar({
     child.unref();
   }
 
+  let watchStartedAt = Date.now();
+  if (Number.isInteger(child.pid) && child.pid > 0) {
+    const queriedStart = getProcessStartTimeMs(child.pid, { platform });
+    if (Number.isFinite(queriedStart)) watchStartedAt = Math.round(queriedStart);
+  }
+
   writeGuardConfig(dshHome, {
     enabled: true,
     profile: profile || cfg.profile || 'web',
     watchPid: child.pid || null,
-    watchStartedAt: Date.now(),
+    watchStartedAt,
     targetPid,
     targetStartedAt: Number.isFinite(resolvedTargetStartedAt) ? resolvedTargetStartedAt : null,
     lastError: '',

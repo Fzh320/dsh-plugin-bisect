@@ -13,6 +13,7 @@ import {
   getWatchdogLogPath,
   isPidAlive,
   isSameProcess,
+  readFlagValue,
   readGuardConfig,
   terminatePidCleanly,
   writeGuardConfig,
@@ -54,10 +55,27 @@ export function getProcessCommandLine(
   }
 }
 
-function isOwnWatchdogCommandLine(commandLine) {
+function normalizePathForMatch(value) {
+  let text = String(value || '').trim();
+  if (text.startsWith('"') && text.endsWith('"')) text = text.slice(1, -1);
+  text = text.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (/^[a-zA-Z]:\//.test(text)) text = text.toLowerCase();
+  return text;
+}
+
+function isOwnWatchdogCommandLine(commandLine, { dshHome = '', profile = '' } = {}) {
   const text = String(commandLine || '').toLowerCase();
   if (!text) return false;
-  return SELF_WATCHDOG_MARKERS.every((marker) => text.includes(marker.toLowerCase()));
+  if (!SELF_WATCHDOG_MARKERS.every((marker) => text.includes(marker.toLowerCase()))) return false;
+  if (dshHome) {
+    const actualHome = readFlagValue(commandLine, '--dsh-home');
+    if (!actualHome || normalizePathForMatch(actualHome) !== normalizePathForMatch(dshHome)) return false;
+  }
+  if (profile) {
+    const actualProfile = readFlagValue(commandLine, '--profile');
+    if (!actualProfile || actualProfile.toLowerCase() !== String(profile).toLowerCase()) return false;
+  }
+  return true;
 }
 
 function isOwnRecoveryWindowCommandLine(commandLine) {
@@ -182,17 +200,29 @@ export function runCleanup({
     });
   }
   for (const proc of listProcesses({ platform, spawnSyncFn })) {
-    if (!isOwnWatchdogCommandLine(proc.commandLine)) continue;
-    const mentionsHome = !dshHome || proc.commandLine.includes(dshHome);
-    const mentionsProfile = !targetProfile || proc.commandLine.includes(targetProfile);
-    if (!mentionsHome || !mentionsProfile) continue;
+    if (
+      !isOwnWatchdogCommandLine(proc.commandLine, {
+        dshHome,
+        profile: targetProfile,
+      })
+    ) {
+      continue;
+    }
     if (!candidateWatchdogs.has(proc.pid)) {
       candidateWatchdogs.set(proc.pid, { commandLine: proc.commandLine, startedAt: null });
     }
   }
+  const liveWatchdogMatches = (pid) =>
+    isOwnWatchdogCommandLine(getProcessCommandLine(pid, { platform, spawnSyncFn }), {
+      dshHome,
+      profile: targetProfile,
+    });
   for (const [pid, info] of candidateWatchdogs) {
     if (pid === process.pid) continue;
-    const cmdOk = isOwnWatchdogCommandLine(info.commandLine);
+    const cmdOk = isOwnWatchdogCommandLine(info.commandLine, {
+      dshHome,
+      profile: targetProfile,
+    });
     const startOk =
       Number.isFinite(info.startedAt) && info.startedAt > 0
         ? isSameProcess(pid, info.startedAt, {
@@ -203,8 +233,18 @@ export function runCleanup({
       result.skippedWatchdogs.push({ pid, reason: cmdOk ? 'identity_mismatch' : 'unverified_command' });
       continue;
     }
+    // Confirm the live process still has this exact plugin/home/profile command
+    // line both before and immediately prior to stopping it (PID reuse guard).
+    if (!liveWatchdogMatches(pid)) {
+      result.skippedWatchdogs.push({ pid, reason: 'identity_mismatch' });
+      continue;
+    }
     if (dryRun) {
       result.stoppedWatchdogs.push({ pid, dryRun: true });
+      continue;
+    }
+    if (!liveWatchdogMatches(pid)) {
+      result.skippedWatchdogs.push({ pid, reason: 'identity_mismatch' });
       continue;
     }
     try {
@@ -219,8 +259,20 @@ export function runCleanup({
   for (const proc of listProcesses({ platform, spawnSyncFn })) {
     if (!isOwnRecoveryWindowCommandLine(proc.commandLine)) continue;
     if (proc.pid === process.pid) continue;
+    const liveWindowMatches = () =>
+      isOwnRecoveryWindowCommandLine(
+        getProcessCommandLine(proc.pid, { platform, spawnSyncFn }),
+      );
+    if (!liveWindowMatches()) {
+      result.skippedWindows.push({ pid: proc.pid, reason: 'identity_mismatch' });
+      continue;
+    }
     if (dryRun) {
       result.closedRecoveryWindows.push({ pid: proc.pid, dryRun: true });
+      continue;
+    }
+    if (!liveWindowMatches()) {
+      result.skippedWindows.push({ pid: proc.pid, reason: 'identity_mismatch' });
       continue;
     }
     try {

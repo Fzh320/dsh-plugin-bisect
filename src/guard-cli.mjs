@@ -45,6 +45,7 @@ import {
   isHostHealthy,
   isPidAlive,
   isSameProcess,
+  queryProcessCommandLine,
   readGuardConfig,
   recordWatchdogError,
   resolveCrashLogDirs,
@@ -1858,7 +1859,7 @@ export async function openSetupUi({
     platform,
     openBrowser,
     cliPath: CLI_ENTRY_PATH,
-    version: '0.4.9',
+    version: '0.5.0',
     getDoctorSummary: () =>
       runDoctor({ dshHome: target.dshHome, profile: target.profile, lang: initialLang }),
     buildLauncherPreview: (opts) => buildGuardLauncherSpec(opts),
@@ -2013,6 +2014,75 @@ Options:
 `);
 }
 
+export function parseShellPidFromCrashLog(text) {
+  const match = /shell pid:\s*(\d+)/i.exec(String(text || ''));
+  if (!match) return 0;
+  const pid = Number.parseInt(match[1], 10);
+  return Number.isInteger(pid) && pid > 0 ? pid : 0;
+}
+
+export function normalizePathForMatch(value) {
+  return String(value || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+/**
+ * Closes the Electron shell that owns DSH's native crash dialog after a host
+ * crash. Only the specific shell recorded in the crash log is eligible, and its
+ * command line, user-data-dir and start time are verified twice. Never kills a
+ * tree (the watchdog may be a descendant) or another DSH/browser instance.
+ */
+export function closeNativeErrorShell({
+  crashLogText,
+  crashLogPath,
+  target,
+  watchedPid,
+  terminatePidFn,
+  isSameProcessFn,
+  isAlive,
+  queryCommandLineFn = queryProcessCommandLine,
+  getStartTimeFn = getProcessStartTimeMs,
+}) {
+  const shellPid = parseShellPidFromCrashLog(crashLogText);
+  if (shellPid <= 0 || shellPid === process.pid || shellPid === watchedPid) return false;
+  if (!isAlive(shellPid)) return false;
+
+  let userDataDir = '';
+  if (crashLogPath) {
+    const logDir = path.dirname(path.resolve(crashLogPath));
+    if (path.basename(logDir).toLowerCase() === 'logs') {
+      userDataDir = path.dirname(logDir);
+    }
+  }
+  if (!userDataDir && target?.dshHome) {
+    userDataDir = path.join(target.dshHome, 'electron-userdata');
+  }
+  const expectedDir = normalizePathForMatch(userDataDir);
+  if (!expectedDir) return false;
+
+  const shellStartedAt = getStartTimeFn(shellPid);
+  if (!Number.isFinite(shellStartedAt)) return false;
+
+  const verify = () => {
+    if (!isAlive(shellPid)) return false;
+    const cmd = queryCommandLineFn(shellPid);
+    const lower = cmd.toLowerCase();
+    if (!lower) return false;
+    if (!lower.includes('deepseek') && !lower.includes('dsh')) return false;
+    if (!normalizePathForMatch(cmd).includes(expectedDir)) return false;
+    if (lower.includes('dsh-plugin-bisect') && lower.includes('--watch')) return false;
+    return isSameProcessFn(shellPid, shellStartedAt);
+  };
+
+  if (!verify()) return false;
+  // Re-verify immediately before terminating to rule out PID reuse.
+  if (!verify()) return false;
+  try {
+    return Boolean(terminatePidFn(shellPid, { tree: false }));
+  } catch {
+    return false;
+  }
+}
+
 export async function runCrashRecoveryCycle({
   target,
   crash,
@@ -2078,6 +2148,27 @@ export async function runCrashRecoveryCycle({
     isSameProcessFn(watchedPid, watchedStartedAt)
   ) {
     suppressedNativeDialog = Boolean(terminatePidFn(watchedPid));
+  }
+
+  // The host is usually already gone when recovery runs; the Electron shell
+  // that shows the native error dialog can still be alive. Close only that
+  // verified shell so the error window does not linger after recovery starts.
+  let nativeDialogClosed = false;
+  if (effectiveLaunchTokens.length > 0) {
+    try {
+      nativeDialogClosed = closeNativeErrorShell({
+        crashLogText,
+        crashLogPath: crash?.crashLogPath || '',
+        target,
+        watchedPid,
+        terminatePidFn,
+        isSameProcessFn,
+        isAlive,
+      });
+    } catch {
+      nativeDialogClosed = false;
+    }
+    if (nativeDialogClosed) suppressedNativeDialog = true;
   }
 
   const buildPluginsList = (
@@ -2318,31 +2409,38 @@ export async function runCrashRecoveryCycle({
 
   let wakeMonitor = null;
   let healthySinceMs = 0;
+  let lastUiOpenAt = 0;
+  const UI_OPEN_MIN_INTERVAL_MS = 5000;
   if (wakeIntervalMs > 0) {
     wakeMonitor = setInterval(() => {
-      if (ui.isSettled?.()) return;
-      const cfg = readConfigFn(target.dshHome);
-      const nowMs = nowFn();
-      const profile = target.profile || cfg.profile || 'web';
-      const healthy = hostHealthyFn
-        ? Boolean(hostHealthyFn({ profile, now: nowMs }))
-        : isHostHealthy({ dshHome: target.dshHome, profile, now: nowMs });
-      if (healthy) {
-        if (!healthySinceMs) healthySinceMs = nowMs;
-      } else {
-        healthySinceMs = 0;
-      }
-      const hostRecovered = healthySinceMs > 0 && nowMs - healthySinceMs >= HOST_HEALTHY_STABLE_MS;
-      if (!cfg.enabled || hostRecovered) {
-        ui.forceClose?.().catch(() => {});
-        return;
-      }
-      if (!suppressedNativeDialog && watchedPid > 0 && !isAlive(watchedPid)) {
-        ui.forceClose?.().catch(() => {});
-        return;
-      }
-      if (!ui.isUiAlive?.(uiStaleMs)) {
-        ui.openWindow?.();
+      try {
+        if (ui.isSettled?.()) return;
+        const cfg = readConfigFn(target.dshHome);
+        const nowMs = nowFn();
+        const profile = target.profile || cfg.profile || 'web';
+        const healthy = hostHealthyFn
+          ? Boolean(hostHealthyFn({ profile, now: nowMs }))
+          : isHostHealthy({ dshHome: target.dshHome, profile, now: nowMs });
+        if (healthy) {
+          if (!healthySinceMs) healthySinceMs = nowMs;
+        } else {
+          healthySinceMs = 0;
+        }
+        const hostRecovered = healthySinceMs > 0 && nowMs - healthySinceMs >= HOST_HEALTHY_STABLE_MS;
+        if (!cfg.enabled || hostRecovered) {
+          Promise.resolve(ui.forceClose?.()).catch(() => {});
+          return;
+        }
+        if (!ui.isUiAlive?.(uiStaleMs)) {
+          if (!lastUiOpenAt || nowMs - lastUiOpenAt >= UI_OPEN_MIN_INTERVAL_MS) {
+            lastUiOpenAt = nowMs;
+            const opened = ui.openWindow?.();
+            if (opened && typeof opened.catch === 'function') opened.catch(() => {});
+          }
+        }
+      } catch {
+        // A transient config read / health probe / window error must never
+        // throw out of the interval callback and terminate the watchdog.
       }
     }, wakeIntervalMs);
   }
@@ -2357,16 +2455,30 @@ export async function runCrashRecoveryCycle({
   let nextTargetPid = 0;
   let nextTargetStartedAt = null;
   if (actionResult && actionResult.action === 'relaunch' && effectiveLaunchTokens.length > 0) {
+    const relaunchTokens = effectiveLaunchTokens.slice();
+    // Keep the desktop shell on the same isolated Electron user-data-dir after a
+    // recovery relaunch (the watchdog's launch command only has the executable).
+    if (
+      /\.exe$/i.test(relaunchTokens[0]) &&
+      !relaunchTokens.some((t) => /^--user-data-dir(=|$)/i.test(t)) &&
+      crash?.crashLogPath
+    ) {
+      const crashLogDir = path.dirname(path.resolve(crash.crashLogPath));
+      if (path.basename(crashLogDir).toLowerCase() === 'logs') {
+        relaunchTokens.push('--user-data-dir=' + path.dirname(crashLogDir));
+      }
+    }
     if (typeof relaunchFn === 'function') {
-      const launched = await relaunchFn(effectiveLaunchTokens);
+      const launched = await relaunchFn(relaunchTokens);
       nextTargetPid = Number.isInteger(launched?.pid) ? launched.pid : 0;
     } else {
       const inv = normalizeSpawnInvocation(
-        effectiveLaunchTokens[0],
-        effectiveLaunchTokens.slice(1),
+        relaunchTokens[0],
+        relaunchTokens.slice(1),
         { shell: false },
       );
       const relaunchEnv = { ...process.env, DSH_HOME: target.dshHome };
+      if (target.profile) relaunchEnv.DSH_PROFILE = target.profile;
       delete relaunchEnv.ELECTRON_RUN_AS_NODE;
       const child = spawn(inv.command, inv.args, {
         detached: true,
@@ -2394,6 +2506,7 @@ export async function runCrashRecoveryCycle({
     nextTargetPid,
     nextTargetStartedAt,
     suppressedNativeDialog,
+    nativeDialogClosed,
   };
 }
 

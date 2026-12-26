@@ -19,6 +19,7 @@ import {
   buildGuardLauncherSpec,
   buildIssueReport,
   buildUiPluginList,
+  closeNativeErrorShell,
   completeFirstRunConsent,
   createBisectSession,
   createGuardLauncher,
@@ -713,7 +714,7 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
   // 1. cordis.patch.yml uses root package specifier so DSH 0.2.2-rc.1 loads dsh.client / client.js
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.4.9');
+  assert.equal(pkgJson.version, '0.5.0');
   assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect'/);
   assert.doesNotMatch(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
@@ -1255,6 +1256,7 @@ test('v0.5.0 unified scheme: watchdog, DSH bottom-left sidebar.footer.action slo
       profile: 'web',
       targetPid: 98765,
       spawnFn: fakeSpawn,
+      isOwnWatchdogFn: () => true,
     });
     assert.equal(dupSpawn.spawned, false);
     assert.equal(dupSpawn.reason, 'already_running');
@@ -1848,8 +1850,8 @@ test('v0.4.4 fixes: root-path client entry, strict Cordis proxy, watchdog lastEr
   });
   assert.match(recoveryHtml, /prefers-color-scheme:\s*dark/);
   assert.match(recoveryHtml, /id="pluginFilterInput"/);
-  assert.match(recoveryHtml, /id="btnFilterDisabled"/);
-  assert.match(recoveryHtml, /id="btnResetRecommended"/);
+  assert.match(recoveryHtml, /id="btnFilterFaulty"/);
+  assert.doesNotMatch(recoveryHtml, /btnResetRecommended/);
 
   const setupHtml = renderSetupDialogHtml({
     token: 'tok',
@@ -2661,16 +2663,20 @@ test('v0.4.8 improvements: role/faulty badges, multi-size HiDPI icons, autostart
     assert.match(recZhHtml, /原已禁用/);
     assert.match(recZhHtml, /is-culprit/);
 
-    // 2. Multi-resolution ICO (32/64/128) & 128x128 HiDPI PNG served by recovery server
+    // 2. Multi-resolution ICO (16/24/32/48/64/128/256) & 128x128 HiDPI PNG served by recovery server
     const recServer = await startRecoveryUiServer({ openBrowser: false, onAutoBisect: async () => ({}) });
     try {
       const icoBuf = Buffer.from(await (await fetch(`${recServer.url}favicon.ico`)).arrayBuffer());
       assert.equal(icoBuf.readUInt16LE(0), 0);
       assert.equal(icoBuf.readUInt16LE(2), 1);
-      assert.equal(icoBuf.readUInt16LE(4), 3);
-      assert.equal(icoBuf.readUInt8(6), 32);
-      assert.equal(icoBuf.readUInt8(22), 64);
-      assert.equal(icoBuf.readUInt8(38), 128);
+      assert.equal(icoBuf.readUInt16LE(4), 7);
+      assert.equal(icoBuf.readUInt8(6), 16);
+      assert.equal(icoBuf.readUInt8(22), 24);
+      assert.equal(icoBuf.readUInt8(38), 32);
+      assert.equal(icoBuf.readUInt8(54), 48);
+      assert.equal(icoBuf.readUInt8(70), 64);
+      assert.equal(icoBuf.readUInt8(86), 128);
+      assert.equal(icoBuf.readUInt8(102), 0);
 
       const pngBuf = Buffer.from(await (await fetch(`${recServer.url}favicon.png`)).arrayBuffer());
       assert.equal(pngBuf.readUInt32BE(16), 128);
@@ -2911,7 +2917,23 @@ test('v0.4.9: first-run consent is explicit, persistent, and clears legacy silen
     assert.ok(!secondInit.needsConsent);
     assert.equal(getAutoStartStatus({ autoStartDir, dshHome, profile: 'desktop' }).exists, false);
 
+    // A second submission after the choice is resolved is an explicit no-op.
+    const duplicate = completeFirstRunConsent(dshHome, {
+      accepted: true,
+      enableGuard: true,
+      autoStart: true,
+      profile: 'desktop',
+      autoStartDir,
+      cliPath,
+      allowOsAutoStart: true,
+    });
+    assert.equal(duplicate.ok, false);
+    assert.equal(duplicate.outcome, 'already_resolved');
+    assert.equal(duplicate.enabled, false);
+    assert.equal(getAutoStartStatus({ autoStartDir, dshHome, profile: 'desktop' }).exists, false);
+
     // Accepting with explicit choices persists both guard and auto-start.
+    writeGuardConfig(dshHome, { consentPending: true, consentAcknowledgedAt: null });
     const accepted = completeFirstRunConsent(dshHome, {
       accepted: true,
       enableGuard: true,
@@ -2921,6 +2943,8 @@ test('v0.4.9: first-run consent is explicit, persistent, and clears legacy silen
       cliPath,
       allowOsAutoStart: true,
     });
+    assert.equal(accepted.ok, true);
+    assert.equal(accepted.outcome, 'accepted');
     assert.equal(accepted.enabled, true);
     assert.equal(accepted.autoStart, true);
     assert.equal(accepted.consentPending, false);
@@ -2999,6 +3023,58 @@ test('v0.4.9: recovery window stays open until host heartbeat is healthy for sta
     assert.ok(HOST_HEALTHY_STABLE_MS >= 3000);
     assert.equal(forceCloseCount, 1);
     assert.equal(result.action, 'auto_closed');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.10: recovery window stays open when the watched host is already dead and native dialog was not suppressed', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-dead-watch-'));
+  try {
+    const dshHome = path.join(tmpRoot, 'dsh-home');
+    const profileDir = path.join(dshHome, 'profiles', 'desktop');
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.writeFileSync(path.join(profileDir, 'cordis.patch.yml'), 'plugins: []\n', 'utf8');
+    setGuardEnabled(dshHome, true, { profile: 'desktop' });
+
+    let resolveWait;
+    let forceCloseCount = 0;
+    let firstForceCloseAt = 0;
+    let fakeNow = 1000;
+    const result = await runCrashRecoveryCycle({
+      target: detectDshProfile({ dshHome, profile: 'desktop' }),
+      crash: { reason: 'host_crash_log' },
+      watchedPid: 3003,
+      watchedStartedAt: 1234567890,
+      isSameProcessFn: () => false,
+      terminatePidFn: () => false,
+      explicitLaunchCmd: 'node -e "process.exit(0)"',
+      openBrowser: false,
+      wakeIntervalMs: 10,
+      uiStaleMs: 100000,
+      nowFn: () => { fakeNow += 1000; return fakeNow; },
+      hostHealthyFn: ({ now }) => now >= 8000,
+      isAlive: () => false,
+      startUiFn: async () => ({
+        url: 'http://127.0.0.1:1/',
+        token: 'tok',
+        openWindow: () => {},
+        isUiAlive: () => true,
+        forceClose: async () => {
+          forceCloseCount += 1;
+          if (!firstForceCloseAt) firstForceCloseAt = fakeNow;
+          resolveWait({ action: 'auto_closed' });
+        },
+        waitForAction: () => new Promise((resolve) => { resolveWait = resolve; }),
+        close: async () => {},
+      }),
+    });
+    assert.equal(result.action, 'auto_closed');
+    assert.equal(forceCloseCount, 1);
+    assert.ok(
+      firstForceCloseAt >= 8000 + HOST_HEALTHY_STABLE_MS,
+      `forceClose happened too early at ${firstForceCloseAt}`,
+    );
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -3096,6 +3172,9 @@ test('v0.4.9: cleanup stops only verified own processes and preserves user files
       if (joined.includes('ProcessId = 5001') && joined.includes('.CommandLine')) {
         return { stdout: watchdogCmd, status: 0 };
       }
+      if (joined.includes('ProcessId = 6001') && joined.includes('.CommandLine')) {
+        return { stdout: recoveryCmd, status: 0 };
+      }
       return { stdout: '', status: 0 };
     };
 
@@ -3130,3 +3209,143 @@ test('v0.4.9: cleanup stops only verified own processes and preserves user files
   }
 });
 
+
+
+test('v0.4.11: X-close of recovery window never auto-applies draft or loops relaunch', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-userclose-'));
+  try {
+    let applyCalls = 0;
+    const server = await startRecoveryUiServer({
+      lang: 'zh',
+      dshHome: tmpRoot,
+      openBrowser: false,
+      previewMode: true,
+      onApplySelection: async () => { applyCalls += 1; return { plugins: [] }; },
+    });
+    try {
+      const actionPromise = server.waitForAction();
+      const res = await fetch(new URL('/api/user-close', server.url), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Bisect-Token': server.token },
+        body: JSON.stringify({ disabledIds: ['demo-crash-plugin'], enabledIds: [] }),
+      });
+      assert.equal(res.status, 200);
+      const action = await actionPromise;
+      assert.equal(action.action, 'cancelled');
+      assert.equal(applyCalls, 0);
+    } finally {
+      await server.close();
+    }
+
+    applyCalls = 0;
+    const server2 = await startRecoveryUiServer({
+      lang: 'zh',
+      dshHome: tmpRoot,
+      openBrowser: false,
+      previewMode: true,
+      onApplySelection: async () => { applyCalls += 1; return { plugins: [] }; },
+    });
+    try {
+      const applyRes = await fetch(new URL('/api/apply-selection', server2.url), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Bisect-Token': server2.token },
+        body: JSON.stringify({ disabledIds: ['demo-crash-plugin'], enabledIds: [] }),
+      });
+      assert.equal(applyRes.status, 200);
+      assert.equal(applyCalls, 1);
+      const actionPromise = server2.waitForAction();
+      const res = await fetch(new URL('/api/user-close', server2.url), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: server2.token }),
+      });
+      assert.equal(res.status, 200);
+      const action = await actionPromise;
+      assert.equal(action.action, 'relaunch');
+      assert.equal(applyCalls, 1);
+    } finally {
+      await server2.close();
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.11: wake monitor throttles recovery window reopening', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-wake-throttle-'));
+  try {
+    const dshHome = path.join(tmpRoot, 'dsh-home');
+    const profileDir = path.join(dshHome, 'profiles', 'desktop');
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.writeFileSync(path.join(profileDir, 'cordis.patch.yml'), 'plugins: []\n', 'utf8');
+    setGuardEnabled(dshHome, true, { profile: 'desktop' });
+    let resolveWait;
+    let openWindowCount = 0;
+    let aliveChecks = 0;
+    let fakeNow = 1000;
+    const result = await runCrashRecoveryCycle({
+      target: detectDshProfile({ dshHome, profile: 'desktop' }),
+      crash: { reason: 'host_crash_log' },
+      watchedPid: 0,
+      explicitLaunchCmd: '',
+      openBrowser: false,
+      wakeIntervalMs: 2,
+      uiStaleMs: 1,
+      nowFn: () => { fakeNow += 1000; return fakeNow; },
+      hostHealthyFn: () => false,
+      isAlive: () => true,
+      startUiFn: async () => ({
+        url: 'http://127.0.0.1:1/',
+        token: 'tok',
+        openWindow: () => { openWindowCount += 1; },
+        isUiAlive: () => {
+          aliveChecks += 1;
+          if (aliveChecks >= 7) setGuardEnabled(dshHome, false, { profile: 'desktop' });
+          return false;
+        },
+        forceClose: async () => resolveWait({ action: 'auto_closed' }),
+        waitForAction: () => new Promise((resolve) => { resolveWait = resolve; }),
+        close: async () => {},
+      }),
+    });
+    assert.equal(result.action, 'auto_closed');
+    assert.ok(openWindowCount >= 1);
+    assert.ok(openWindowCount <= 2, 'wake monitor should not reopen on every tick');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.11: native DSH error shell is closed only after command-line and identity verification', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-shell-'));
+  try {
+    const dshHome = path.join(tmpRoot, 'dsh-home');
+    const logDir = path.join(dshHome, 'electron-userdata', 'logs');
+    fs.mkdirSync(logDir, { recursive: true });
+    const crashLogPath = path.join(logDir, 'crash-2026-12-26T17-40-12-533Z-host.log');
+    fs.writeFileSync(crashLogPath, 'shell pid: 4444\n', 'utf8');
+    const target = detectDshProfile({ dshHome, profile: 'desktop' });
+    const killed = [];
+    const base = {
+      crashLogText: 'shell pid: 4444\n',
+      crashLogPath,
+      target,
+      watchedPid: 3333,
+      terminatePidFn: (pid, opts) => { killed.push([pid, opts]); return true; },
+      isSameProcessFn: () => true,
+      isAlive: () => true,
+      getStartTimeFn: () => 123456,
+    };
+    assert.equal(closeNativeErrorShell({ ...base, queryCommandLineFn: () => 'DeepSeek Harness.exe --user-data-dir=' + path.join(dshHome, 'electron-userdata') }), true);
+    assert.deepEqual(killed, [[4444, { tree: false }]]);
+
+    killed.length = 0;
+    assert.equal(closeNativeErrorShell({ ...base, queryCommandLineFn: () => 'DeepSeek Harness.exe --user-data-dir=C:/other/profile' }), false);
+    assert.equal(closeNativeErrorShell({ ...base, queryCommandLineFn: () => 'node dsh-plugin-bisect --watch --dsh-home=' + dshHome }), false);
+    assert.equal(closeNativeErrorShell({ ...base, getStartTimeFn: () => NaN }), false);
+    assert.equal(closeNativeErrorShell({ ...base, isSameProcessFn: () => false, queryCommandLineFn: () => 'DeepSeek Harness.exe --user-data-dir=' + path.join(dshHome, 'electron-userdata') }), false);
+    assert.equal(killed.length, 0);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

@@ -1,8 +1,8 @@
-# dsh-plugin-bisect (v0.4.9)
+# dsh-plugin-bisect (v0.5.0)
 
-> **Opt-in crash protection in DSH's bottom-left sidebar: after you explicitly enable it, the Guard replaces the native error dialog on crash, locates broken plugins automatically in isolation, keeps the recovery window open until DSH is healthy, and restarts DSH with 1 click.**
+> **Opt-in crash protection in DSH's bottom-left sidebar: after you explicitly enable it, the Guard replaces the native error dialog on crash, locates broken plugins automatically in isolation, keeps the recovery window open until DSH is healthy, and applies changes and restarts DSH with 1 click.**
 
-`dsh-plugin-bisect` adds a **Guard** switch (`Guard: Off / On` or `守护: 关 / 开`, with automatic `Auto / 中文 / English` detection and a setup switcher) in DSH's bottom-left footer (`sidebar.footer.action`) backed by a detached plain-Node parallel watchdog (`--watch` and OS-login `--watch-daemon`). **First run does not enable anything silently**: a one-time consent dialog asks you to opt in, with Crash Guard preselected and OS login auto-start unchecked. Declining is remembered and not asked again for this consent version. Legacy v0.4.8 silent auto-start entries are removed during migration and consent is requested again.
+`dsh-plugin-bisect` adds a **Guard** switch (`Guard: Off / On` or `守护: 关 / 开`, with automatic `Auto / 中文 / English` detection and a setup switcher) in DSH's bottom-left footer (`sidebar.footer.action`) backed by a detached plain-Node parallel watchdog (`--watch` and OS-login `--watch-daemon`). A **gear settings button** next to the guard switch opens the setup window for Guard, OS login auto-start, and language. **First run does not enable anything silently**: a one-time consent dialog asks you to opt in, with Crash Guard preselected and OS login auto-start unchecked. Declining is remembered and not asked again for this consent version. Legacy v0.4.8 silent auto-start entries are removed during migration and consent is requested again.
 
 [简体中文说明](./README.zh-CN.md) · [Upstream PR Proposal](./docs/UPSTREAM_PR_PROPOSAL.md)
 
@@ -14,17 +14,18 @@
    - On first run, shows an explicit consent dialog: **Enable Crash Guard** (preselected) and **Start with system login** (unchecked, depends on Guard). Clicking **Not now** stores a persisted refusal and keeps everything off. The footer switch can reopen the consent dialog while it is still pending.
    - Declares Cordis 4 server contract `inject = ['connection']`, serving `/api/dsh-bisect.status`, `/api/dsh-bisect.toggle`, `/api/dsh-bisect.consent`, `/api/dsh-bisect.ack-notice`, and `/api/dsh-bisect.open-setup`.
 2. **Persistent Watchdog, Host Heartbeat & Native Dialog Replacement**:
-   - Once opted in, spawns a persistent session watchdog (`--watch`) and optional OS-login daemon (`--watch-daemon`) with `ELECTRON_RUN_AS_NODE: '1'` and a multi-resolution high-DPI icon (`32/64/128`).
+   - Once opted in, spawns a persistent session watchdog (`--watch`) and optional OS-login daemon (`--watch-daemon`) with `ELECTRON_RUN_AS_NODE: '1'` and a multi-resolution high-DPI icon (`16/24/32/48/64/128/256`).
    - The plugin writes a per-profile host heartbeat to `bisect-host.json` (about every 1.2s; stale after 6s; marked exited on clean shutdown). The recovery window auto-closes only after the same profile has been continuously healthy for about 4s (or Guard is disabled).
    - On crash with a valid relaunch path, closes DSH's redundant native error popup, opens a centered `600×500` card dialog, wakes it if closed while still crashing, and auto-closes once DSH recovers.
 3. **Recovery Window Lifecycle & Safe Cleanup**:
-   - Each recovery window uses a unique `--user-data-dir` under `os.tmpdir()` and is tracked by PID + process start time. Closing first waits for the page's `/api/heartbeat` handshake to receive `autoClosed` and call `window.close()`; only after a timeout does it terminate a verified own Chromium `--app` child. It never kills `chrome.exe` by name.
+   - On Windows, when the Electron runtime bundled with DSH is available, the recovery window is a frameless Electron window with a page-owned title bar (minimize/close); otherwise it falls back to an Edge/Chrome `--app` window.
+   - Each recovery window uses a unique `--user-data-dir` under `os.tmpdir()` and is tracked by PID + process start time. Closing first waits for the page's `/api/heartbeat` handshake to receive `autoClosed` and close itself; only after a timeout does it terminate a verified own window child. It never kills `chrome.exe` by name.
    - If the fallback default browser is used, no child process is tracked and only the page closes itself.
 4. **3-Layer Extreme-Case Protection, Roles & Multi-Culprit Isolation**:
    - **Layer 1 (Direct crash-log suspects / pre-load fallback)**: Tests single or multiple plugins named in crash logs first and prunes false positives. Pre-load crashes are caught automatically when login auto-start (`--watch-daemon`) or Scheme B is active.
    - **Layer 2 (Multi-culprit iterative bisect)**: When 2+ plugins fail simultaneously, verifies disabling culprit #1 and continues monotone prefix binary search in `os.tmpdir()` (up to `maxCulprits=8`), then prunes redundant disables for conflict pairs.
    - **Layer 3 (Non-plugin crashes / manual fallback / write errors)**: Detects `baseline_failed` without disabling healthy plugins; shows clear badges for `⚠ Faulty`, `🔒 Core Protected`, `Built-in`, and `Pre-disabled` entries; surfaces permission errors cleanly.
-   - Live YAML diff updates immediately as you toggle checkboxes. A timestamped backup is written when you click **Apply selection**, followed by 1-click **Restart DSH**.
+   - Live YAML diff updates immediately as you toggle checkboxes. A timestamped backup is written when you click **Apply selection**, followed by 1-click **Apply & Restart**.
 
 ### Scheme B (Alternative · Standalone Desktop Launcher)
 
@@ -37,7 +38,7 @@ Opens the local setup wizard where you can toggle Guard protection, toggle OS lo
 
 ## One-Click Cleanup & Uninstall
 
-No separate uninstaller binary is required. Use the **Clean up** button in Setup, or run:
+No separate uninstaller binary is required. Run:
 
 ```bash
 npx dsh-plugin-bisect --cleanup

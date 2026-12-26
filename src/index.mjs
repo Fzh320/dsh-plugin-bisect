@@ -93,6 +93,8 @@ export { runCleanup } from './cleanup.mjs';
 
 export {
   buildUiPluginList,
+  closeNativeErrorShell,
+  parseShellPidFromCrashLog,
   runCrashRecoveryCycle,
   runDoctor,
   runGuardMode,

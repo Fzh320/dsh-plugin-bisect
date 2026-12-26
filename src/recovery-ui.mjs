@@ -7,12 +7,13 @@ import { spawn } from 'node:child_process';
 import zlib from 'node:zlib';
 import {
   getProcessStartTimeMs,
+  isPidAlive,
   isSameProcess,
   resolveUserLanguage,
   terminatePidCleanly,
 } from './watchdog.mjs';
 
-export const APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="shieldBg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient></defs><rect x="1" y="1" width="30" height="30" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/><path d="M16 5.2L25 8.9V15.8C25 21.3 21.2 25.8 16 27.2C10.8 25.8 7 21.3 7 15.8V8.9L16 5.2Z" fill="url(#shieldBg)"/><path d="M11.6 16.2L14.6 19.2L20.6 12.9" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+export const APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="iconBg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient></defs><rect width="32" height="32" rx="7" fill="url(#iconBg)"/><path d="M16 6.1L24.7 9.3V15.3C24.7 20.4 21.2 24.8 16 26.8C10.8 24.8 7.3 20.4 7.3 15.3V9.3L16 6.1Z" fill="#ffffff"/><path d="M12 15.6L14.8 18.4L20.2 12.6" fill="none" stroke="#1d4ed8" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 function crc32(buf) {
   let c = 0xffffffff;
@@ -44,47 +45,46 @@ function pointToSegDist(px, py, x1, y1, x2, y2) {
 }
 
 function isInsideShield(x, y) {
-  if (y < 5.2 || y > 27.2 || x < 7.0 || x > 25.0) return false;
+  if (y < 6.1 || y > 26.8 || x < 7.3 || x > 24.7) return false;
   const dx = Math.abs(x - 16);
-  if (y < 8.9) {
-    const maxDx = ((y - 5.2) / 3.7) * 9.0;
+  if (y < 9.3) {
+    const maxDx = ((y - 6.1) / 3.2) * 8.7;
     return dx <= maxDx;
   }
-  if (y <= 15.8) return dx <= 9.0;
-  const normY = (y - 15.8) / 11.4;
-  const maxDx = 9.0 * Math.sqrt(Math.max(0, 1 - normY * normY));
+  if (y <= 15.3) return dx <= 8.7;
+  const normY = (y - 15.3) / 11.5;
+  const maxDx = 8.7 * Math.sqrt(Math.max(0, 1 - normY * normY));
   return dx <= maxDx;
 }
 
+function isInsideRoundedSquare(x, y) {
+  const radius = 7;
+  const cx = Math.max(radius, Math.min(32 - radius, x));
+  const cy = Math.max(radius, Math.min(32 - radius, y));
+  return Math.hypot(x - cx, y - cy) <= radius;
+}
+
 function sampleIconPixel(px, py) {
-  const clampedX = Math.max(8.5, Math.min(23.5, px));
-  const clampedY = Math.max(8.5, Math.min(23.5, py));
-  const cornerDist = Math.hypot(px - clampedX, py - clampedY);
-  if (cornerDist > 7.5) {
+  if (!isInsideRoundedSquare(px, py)) {
     return [0, 0, 0, 0];
   }
-  let r = 15;
-  let g = 23;
-  let b = 42;
-  if (cornerDist > 6.5) {
-    r = 51;
-    g = 65;
-    b = 85;
-  }
+  const t = Math.max(0, Math.min(1, py / 32));
+  let r = Math.round(59 + (29 - 59) * t);
+  let g = Math.round(130 + (78 - 130) * t);
+  let b = Math.round(246 + (216 - 246) * t);
   if (isInsideShield(px, py)) {
-    const t = Math.max(0, Math.min(1, (py - 5.2) / 22.0));
-    r = Math.round(59 + (29 - 59) * t);
-    g = Math.round(130 + (78 - 130) * t);
-    b = Math.round(246 + (216 - 246) * t);
-  }
-  const checkDist = Math.min(
-    pointToSegDist(px, py, 11.6, 16.2, 14.6, 19.2),
-    pointToSegDist(px, py, 14.6, 19.2, 20.6, 12.9),
-  );
-  if (checkDist <= 1.35) {
     r = 255;
     g = 255;
     b = 255;
+    const checkDist = Math.min(
+      pointToSegDist(px, py, 12.0, 15.6, 14.8, 18.4),
+      pointToSegDist(px, py, 14.8, 18.4, 20.2, 12.6),
+    );
+    if (checkDist <= 1.4) {
+      r = 29;
+      g = 78;
+      b = 216;
+    }
   }
   return [r, g, b, 255];
 }
@@ -144,14 +144,22 @@ export function buildAppIconPngBuffer(size = 128) {
   ]);
 }
 
+const APP_ICON_PNG_16 = buildAppIconPngBuffer(16);
+const APP_ICON_PNG_24 = buildAppIconPngBuffer(24);
 const APP_ICON_PNG_32 = buildAppIconPngBuffer(32);
+const APP_ICON_PNG_48 = buildAppIconPngBuffer(48);
 const APP_ICON_PNG_64 = buildAppIconPngBuffer(64);
 const APP_ICON_PNG_128 = buildAppIconPngBuffer(128);
+const APP_ICON_PNG_256 = buildAppIconPngBuffer(256);
 const APP_ICON_ICO = (() => {
   const frames = [
+    { size: 16, buf: APP_ICON_PNG_16 },
+    { size: 24, buf: APP_ICON_PNG_24 },
     { size: 32, buf: APP_ICON_PNG_32 },
+    { size: 48, buf: APP_ICON_PNG_48 },
     { size: 64, buf: APP_ICON_PNG_64 },
     { size: 128, buf: APP_ICON_PNG_128 },
+    { size: 256, buf: APP_ICON_PNG_256 },
   ];
   const header = Buffer.from([0, 0, 1, 0, frames.length, 0]);
   const dirTable = Buffer.alloc(frames.length * 16);
@@ -172,8 +180,11 @@ const APP_ICON_ICO = (() => {
 
 export const APP_ICON_LINK_TAGS =
   `<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,${encodeURIComponent(APP_ICON_SVG)}" />\n` +
+  `  <link rel="icon" type="image/png" sizes="16x16" href="data:image/png;base64,${APP_ICON_PNG_16.toString('base64')}" />\n` +
   `  <link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,${APP_ICON_PNG_32.toString('base64')}" />\n` +
+  `  <link rel="icon" type="image/png" sizes="48x48" href="data:image/png;base64,${APP_ICON_PNG_48.toString('base64')}" />\n` +
   `  <link rel="icon" type="image/png" sizes="128x128" href="data:image/png;base64,${APP_ICON_PNG_128.toString('base64')}" />\n` +
+  `  <link rel="icon" type="image/png" sizes="256x256" href="data:image/png;base64,${APP_ICON_PNG_256.toString('base64')}" />\n` +
   `  <link rel="shortcut icon" href="/favicon.ico" />`;
 
 export function handleAppIconRequest(req, res, reqPath) {
@@ -307,6 +318,195 @@ export function buildAppWindowSpec(
   };
 }
 
+/**
+ * Resolves the Electron runtime that already ships with DSH. Returns null on
+ * non-Windows platforms or when the runtime is absent, so callers fall back to
+ * the zero-install Edge/Chrome --app window.
+ */
+export function resolveElectronBinary({
+  platform = process.platform,
+  existsSync = fs.existsSync,
+  env = process.env,
+  homedir = os.homedir,
+} = {}) {
+  if (platform !== 'win32') return null;
+  const candidates = [];
+  if (env.BISECT_ELECTRON_PATH) candidates.push(env.BISECT_ELECTRON_PATH);
+  let home = '';
+  try {
+    home = homedir() || '';
+  } catch {
+    home = '';
+  }
+  if (env.DSH_HOME) candidates.push(path.join(env.DSH_HOME, 'electron', 'electron.exe'));
+  if (home) candidates.push(path.join(home, '.dsh', 'electron', 'electron.exe'));
+  if (env.USERPROFILE) candidates.push(path.join(env.USERPROFILE, '.dsh', 'electron', 'electron.exe'));
+  if (env.LOCALAPPDATA) candidates.push(path.join(env.LOCALAPPDATA, 'dsh', 'electron', 'electron.exe'));
+  for (const bin of candidates) {
+    try {
+      if (bin && existsSync(bin)) return bin;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+function buildElectronMainSource(spec) {
+  const header = [
+    'const { app, BrowserWindow, ipcMain } = require("electron");',
+    'const fs = require("fs");',
+    'const path = require("path");',
+    'const appDir = __dirname;',
+    'const SPEC = ' + JSON.stringify(spec) + ';',
+    'app.setName("DeepSeek Harness");',
+    'try { app.setPath("userData", SPEC.userDataDir); } catch {}',
+  ];
+  const body = [
+    'let win = null;',
+    'function bringToFront() {',
+    '  if (!win) return;',
+    '  try { if (win.isMinimized()) win.restore(); } catch {}',
+    '  try { win.setAlwaysOnTop(true); } catch {}',
+    '  try { win.show(); win.focus(); win.moveTop(); } catch {}',
+    '  setTimeout(() => { try { win.setAlwaysOnTop(false); } catch {} }, 400);',
+    '}',
+    'function createWindow() {',
+    '  win = new BrowserWindow({',
+    '    width: SPEC.width,',
+    '    height: SPEC.height,',
+    '    minWidth: 420,',
+    '    minHeight: 320,',
+    '    frame: SPEC.frame === true,',
+    '    show: false,',
+    '    resizable: true,',
+    '    maximizable: false,',
+    '    fullscreenable: false,',
+    '    backgroundColor: "#ffffff",',
+    '    title: "DeepSeek Harness",',
+    '    icon: SPEC.icon,',
+    '    webPreferences: {',
+    '      preload: path.join(appDir, "preload.cjs"),',
+    '      contextIsolation: true,',
+    '      nodeIntegration: false,',
+    '      sandbox: true,',
+    '    },',
+    '  });',
+    '  if (typeof win.removeMenu === "function") win.removeMenu();',
+    '  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));',
+    '  win.webContents.on("will-navigate", (event, targetUrl) => {',
+    '    if (!String(targetUrl || "").startsWith(SPEC.origin)) event.preventDefault();',
+    '  });',
+    '  win.webContents.on("did-fail-load", (event, errorCode, errorDescription, validatedURL, isMainFrame) => {',
+    '    if (isMainFrame) { try { app.quit(); } catch {} }',
+    '  });',
+    '  win.once("ready-to-show", () => {',
+    '    try { win.center(); } catch {}',
+    '    win.show();',
+    '    win.focus();',
+    '    if (SPEC.toFront) bringToFront();',
+    '    try { fs.writeFileSync(SPEC.readyFile, "ready"); } catch {}',
+    '  });',
+    '  win.on("closed", () => { win = null; });',
+    '  win.loadURL(SPEC.url);',
+    '}',
+    'app.on("second-instance", () => { bringToFront(); });',
+    'app.whenReady().then(() => {',
+    '  ipcMain.on("bisect:minimize", () => { if (win) win.minimize(); });',
+    '  ipcMain.on("bisect:close", () => { if (win) win.close(); });',
+    '  createWindow();',
+    '  app.on("activate", () => {',
+    '    if (BrowserWindow.getAllWindows().length === 0) createWindow();',
+    '  });',
+    '});',
+    'app.on("window-all-closed", () => app.quit());',
+  ];
+  return header.join('\n')
+    + '\nif (!app.requestSingleInstanceLock()) {\n'
+    + '  try { fs.writeFileSync(SPEC.readyFile, "focused"); } catch {}\n'
+    + '  app.quit();\n'
+    + '} else {\n'
+    + body.map((line) => '  ' + line).join('\n')
+    + '\n}';
+}
+
+const ELECTRON_PRELOAD_SOURCE = [
+  'const { contextBridge, ipcRenderer } = require("electron");',
+  'contextBridge.exposeInMainWorld("bisectShell", {',
+  '  isShell: true,',
+  '  minimize: () => ipcRenderer.send("bisect:minimize"),',
+  '  close: () => ipcRenderer.send("bisect:close"),',
+  '});',
+].join('\n');
+
+/**
+ * Builds a temporary Electron app that renders the recovery page in a
+ * frameless BrowserWindow with a page-owned title bar. Windows only; returns
+ * null whenever Electron is unavailable so callers can keep the Edge --app
+ * fallback.
+ */
+export function buildElectronShellSpec(
+  url,
+  {
+    platform = process.platform,
+    existsSync = fs.existsSync,
+    env = process.env,
+    tempDir = os.tmpdir(),
+    userDataDir,
+    width = 600,
+    height = 500,
+    frame = false,
+    toFront = false,
+    appDir,
+    iconPngBuffer,
+  } = {},
+) {
+  const safeUrl = String(url || '');
+  if (!/^http:\/\/127\.0\.0\.1:\d+\//.test(safeUrl) || platform !== 'win32') {
+    return null;
+  }
+  const electronBin = resolveElectronBinary({ platform, existsSync, env });
+  if (!electronBin) return null;
+  const resolvedAppDir =
+    appDir || path.join(tempDir, 'dsh-bisect-shell-' + process.pid + '-' + crypto.randomBytes(6).toString('hex'));
+  const resolvedUserDataDir = userDataDir || path.join(tempDir, 'dsh-bisect-ui-window');
+  const w = Number.isInteger(width) && width > 0 ? Math.max(320, width) : 600;
+  const h = Number.isInteger(height) && height > 0 ? Math.max(280, height) : 500;
+  fs.mkdirSync(resolvedAppDir, { recursive: true });
+  const iconPath = path.join(resolvedAppDir, 'icon.png');
+  const readyFile = path.join(resolvedAppDir, 'ready');
+  try { fs.unlinkSync(readyFile); } catch {}
+  fs.writeFileSync(iconPath, iconPngBuffer || buildAppIconPngBuffer(256));
+  fs.writeFileSync(
+    path.join(resolvedAppDir, 'package.json'),
+    JSON.stringify({ name: 'dsh-bisect-recovery', version: '0.0.0', private: true, main: 'main.cjs' }),
+  );
+  fs.writeFileSync(path.join(resolvedAppDir, 'preload.cjs'), ELECTRON_PRELOAD_SOURCE);
+  fs.writeFileSync(
+    path.join(resolvedAppDir, 'main.cjs'),
+    buildElectronMainSource({
+      url: safeUrl,
+      origin: new URL(safeUrl).origin,
+      width: w,
+      height: h,
+      userDataDir: resolvedUserDataDir,
+      icon: iconPath,
+      readyFile,
+      frame: frame === true,
+      toFront: toFront === true,
+    }),
+  );
+  return {
+    browser: 'electron',
+    command: electronBin,
+    args: [resolvedAppDir],
+    userDataDir: resolvedUserDataDir,
+    appDir: resolvedAppDir,
+    readyFile,
+    autoCleanupAppDir: !appDir,
+  };
+}
+
 function openFallbackBrowser(safeUrl, { spawnFn = spawn, platform = process.platform } = {}) {
   try {
     let child;
@@ -336,11 +536,15 @@ export function openLocalUrl(
   url,
   {
     preferAppWindow = true,
+    preferElectronShell = false,
+    electronAppDir,
     spawnFn = spawn,
     platform = process.platform,
     appWindowSpec,
     windowWidth,
     windowHeight,
+    frame,
+    toFront,
     userDataDir,
     onSpawnChild,
   } = {},
@@ -351,8 +555,24 @@ export function openLocalUrl(
       return false;
     }
 
-    if (preferAppWindow) {
-      const appSpec =
+    let appSpec = null;
+    if (preferElectronShell) {
+      try {
+        appSpec = buildElectronShellSpec(safeUrl, {
+          platform,
+          ...(userDataDir ? { userDataDir } : {}),
+          ...(electronAppDir ? { appDir: electronAppDir } : {}),
+          ...(Number.isInteger(windowWidth) && windowWidth > 0 ? { width: windowWidth } : {}),
+          ...(Number.isInteger(windowHeight) && windowHeight > 0 ? { height: windowHeight } : {}),
+          ...(frame !== undefined ? { frame: frame === true } : {}),
+          ...(toFront !== undefined ? { toFront: toFront === true } : {}),
+        });
+      } catch {
+        appSpec = null;
+      }
+    }
+    if (!appSpec && preferAppWindow) {
+      appSpec =
         appWindowSpec !== undefined
           ? appWindowSpec
           : buildAppWindowSpec(safeUrl, {
@@ -361,23 +581,78 @@ export function openLocalUrl(
               ...(Number.isInteger(windowWidth) && windowWidth > 0 ? { width: windowWidth } : {}),
               ...(Number.isInteger(windowHeight) && windowHeight > 0 ? { height: windowHeight } : {}),
             });
-      if (appSpec) {
+    }
+    if (appSpec) {
         try {
           let fellBack = false;
-          const appChild = spawnFn(appSpec.command, appSpec.args, {
+          let readyPoll = null;
+          let startupTimer = null;
+          const isElectronShell = appSpec.browser === 'electron';
+          const readyFile = isElectronShell && typeof appSpec.readyFile === 'string' ? appSpec.readyFile : '';
+          let shellReady = false;
+          const isShellReady = () => {
+            if (shellReady) return true;
+            if (!readyFile) return false;
+            try {
+              if (fs.existsSync(readyFile)) {
+                shellReady = true;
+                return true;
+              }
+            } catch {}
+            return false;
+          };
+          const clearStartupWatch = () => {
+            if (readyPoll) { clearInterval(readyPoll); readyPoll = null; }
+            if (startupTimer) { clearTimeout(startupTimer); startupTimer = null; }
+          };
+          const fallback = () => {
+            if (fellBack) return;
+            fellBack = true;
+            clearStartupWatch();
+            openFallbackBrowser(safeUrl, { spawnFn, platform });
+          };
+          const spawnOptions = {
             detached: true,
             stdio: 'ignore',
             windowsHide: false,
-          });
+          };
+          if (isElectronShell) {
+            const childEnv = { ...process.env };
+            delete childEnv.ELECTRON_RUN_AS_NODE;
+            spawnOptions.env = childEnv;
+          }
+          const appChild = spawnFn(appSpec.command, appSpec.args, spawnOptions);
           if (typeof onSpawnChild === 'function') {
             try { onSpawnChild(appChild); } catch {}
           }
+          if (fellBack) return true;
+          if (readyFile) {
+            readyPoll = setInterval(() => {
+              if (isShellReady()) clearStartupWatch();
+            }, 100);
+            startupTimer = setTimeout(() => {
+              if (isShellReady()) { clearStartupWatch(); return; }
+              try { appChild?.kill?.(); } catch {}
+              fallback();
+            }, 10000);
+            if (typeof readyPoll?.unref === 'function') readyPoll.unref();
+            if (typeof startupTimer?.unref === 'function') startupTimer.unref();
+          }
+          const cleanupAutoAppDir = () => {
+            if (!isElectronShell || appSpec.autoCleanupAppDir !== true || !appSpec.appDir) return;
+            try { fs.rmSync(appSpec.appDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {}
+          };
           if (typeof appChild?.on === 'function') {
-            appChild.on('error', () => {
-              if (fellBack) return;
-              fellBack = true;
-              openFallbackBrowser(safeUrl, { spawnFn, platform });
-            });
+            appChild.on('error', fallback);
+            if (readyFile) {
+              appChild.on('exit', () => {
+                cleanupAutoAppDir();
+                if (isShellReady()) clearStartupWatch();
+                else fallback();
+              });
+            } else if (isElectronShell) {
+              appChild.on('exit', cleanupAutoAppDir);
+            }
           }
           if (typeof appChild?.unref === 'function') {
             appChild.unref();
@@ -386,7 +661,6 @@ export function openLocalUrl(
         } catch {
           // Fall through cleanly to default browser
         }
-      }
     }
 
     return openFallbackBrowser(safeUrl, { spawnFn, platform });
@@ -606,8 +880,8 @@ export function renderRecoveryDialogHtml({
     .metrics {
       margin-top: 14px;
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 12px;
+      grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.75fr);
+      gap: 16px;
       padding: 12px 0;
       border-top: 1px solid var(--divider);
       border-bottom: 1px solid var(--divider);
@@ -615,9 +889,40 @@ export function renderRecoveryDialogHtml({
       font-variant-numeric: tabular-nums;
     }
     .metric-label { font-family: var(--sans); font-size: 11.5px; color: var(--ink-muted); }
-    .metric-value { margin-top: 3px; font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .metric-value { margin-top: 4px; font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .metric-value.metric-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      overflow: visible;
+      white-space: normal;
+      line-height: 1.45;
+    }
+    .metric-chip {
+      display: inline-flex;
+      align-items: center;
+      max-width: 100%;
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      white-space: normal;
+    }
+    .metric-chip-err {
+      background: var(--crimson-bg);
+      border: 1px solid var(--crimson-border);
+      color: var(--crimson-text);
+    }
+    .metric-empty { color: var(--ink-muted); }
     .metric-err { color: var(--crimson); }
     .metric-ok { color: var(--emerald); }
+    @media (max-width: 520px) {
+      .metrics { grid-template-columns: 1fr; gap: 10px; }
+      .content-row { align-items: flex-start; }
+    }
     .steps {
       margin-top: 14px;
       border: 1px solid var(--border);
@@ -877,6 +1182,69 @@ export function renderRecoveryDialogHtml({
       outline: 2px solid var(--ink);
       outline-offset: 2px;
     }
+    .win-controls {
+      display: none;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+      -webkit-app-region: no-drag;
+    }
+    html.shell .win-controls {
+      display: flex;
+    }
+    .win-btn {
+      width: 30px;
+      height: 28px;
+      border: 0;
+      padding: 0;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--ink-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .win-btn:hover {
+      background: var(--hover);
+      color: var(--ink);
+    }
+    .win-btn.win-btn-close:hover {
+      background: #dc2626;
+      color: #ffffff;
+    }
+    .win-btn:focus-visible {
+      outline: 2px solid var(--ink);
+      outline-offset: 1px;
+    }
+    html.shell,
+    html.shell body {
+      background: var(--surface);
+    }
+    html.shell body {
+      padding: 0;
+    }
+    html.shell .dialog {
+      border: 0;
+      border-radius: 0;
+      box-shadow: none;
+    }
+    html.shell .card-header {
+      -webkit-app-region: drag;
+      user-select: none;
+      padding-left: 16px;
+      padding-right: 8px;
+      min-height: 40px;
+    }
+    html.shell .card-brand {
+      min-width: 0;
+      pointer-events: none;
+    }
+    html.shell .card-brand span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
   </style>
 </head>
 <body>
@@ -885,13 +1253,19 @@ export function renderRecoveryDialogHtml({
     const BOOT = ${bootstrap};
     let state = BOOT.initialState || {};
     const lang = BOOT.lang === 'en' ? 'en' : 'zh';
+    const SHELL = !!(window.bisectShell && window.bisectShell.isShell);
+    if (SHELL) {
+      try { document.documentElement.classList.add('shell'); } catch {}
+    }
     const zh = {
       winTitle: 'DeepSeek Harness · 故障恢复',
+      winMinimize: '最小化',
+      winClose: '关闭窗口',
       promptTitle: '应用无法启动或已意外停止',
       promptHint: '原配置尚未修改。点击下方按钮自动排查有问题的插件，或直接从备份恢复。',
       bakTitle: '已自动定位备份：',
       btnExit: '关闭',
-      btnRelaunch: '重启 DSH',
+      btnRelaunch: '应用并重启',
       btnAuto: '自动排查问题插件',
       btnRestore: '从备份恢复',
       btnReport: '复制报告',
@@ -920,12 +1294,10 @@ export function renderRecoveryDialogHtml({
       btnApply: '应用并关闭',
       appliedNotice: '已备份原配置并保存更改。',
       filterPlaceholder: '搜索插件名称或 ID…',
-      filterDisabledOnly: '仅看已禁用',
-      filterResetDefault: '恢复推荐',
+      filterFaultyOnly: '仅看出错插件',
       filterEmpty: '没有匹配的插件',
       mCulprit: '问题插件',
       mPreserved: '保持启用',
-      mSteps: '排查步数',
       restoredTitle: '已恢复最近备份',
       restoredHint: '已还原至最近一份有效配置备份。',
       unresolvedTitle: '未能自动隔离问题插件',
@@ -937,11 +1309,13 @@ export function renderRecoveryDialogHtml({
     };
     const en = {
       winTitle: 'DeepSeek Harness · Crash Recovery',
+      winMinimize: 'Minimize',
+      winClose: 'Close window',
       promptTitle: 'App failed to start or stopped unexpectedly',
       promptHint: 'Your settings have not been changed. Check for faulty plugins automatically, or restore a backup.',
       bakTitle: 'Backup found: ',
       btnExit: 'Close',
-      btnRelaunch: 'Restart DSH',
+      btnRelaunch: 'Apply & Restart',
       btnAuto: 'Find Faulty Plugin',
       btnRestore: 'Restore Backup',
       btnReport: 'Copy Report',
@@ -970,12 +1344,10 @@ export function renderRecoveryDialogHtml({
       btnApply: 'Save & Close',
       appliedNotice: 'Backup saved and changes applied.',
       filterPlaceholder: 'Search plugin…',
-      filterDisabledOnly: 'Disabled only',
-      filterResetDefault: 'Recommended',
+      filterFaultyOnly: 'Faulty only',
       filterEmpty: 'No matching plugins',
       mCulprit: 'Faulty',
       mPreserved: 'Enabled',
-      mSteps: 'Checks',
       restoredTitle: 'Backup restored',
       restoredHint: 'Reverted to the latest backup file.',
       unresolvedTitle: 'Could not isolate faulty plugin',
@@ -989,8 +1361,9 @@ export function renderRecoveryDialogHtml({
     let copied = false;
     let pollTimer = null;
     let draftPlugins = null;
+    let closingByProgram = false;
     let filterQuery = '';
-    let showDisabledOnly = false;
+    let showFaultyOnly = false;
 
     function esc(s) {
       return String(s ?? '')
@@ -1055,6 +1428,17 @@ export function renderRecoveryDialogHtml({
           draftPlugins = state.plugins.map((p) => ({ ...p }));
         }
         render();
+      } else {
+        try {
+          const errorState = await res.json();
+          if (errorState && typeof errorState === 'object' && typeof errorState.phase === 'string') {
+            state = errorState;
+            if (Array.isArray(state.plugins) && state.plugins.length > 0 && !draftPlugins) {
+              draftPlugins = state.plugins.map((p) => ({ ...p }));
+            }
+            render();
+          }
+        } catch {}
       }
     }
 
@@ -1083,6 +1467,14 @@ export function renderRecoveryDialogHtml({
           '</div>';
       }).join('');
       return '<div class="steps">' + rows + '</div>';
+    }
+
+    function renderMetricChips(ids) {
+      const list = (Array.isArray(ids) ? ids : []).map((id) => String(id || '')).filter(Boolean);
+      if (!list.length) return '<span class="metric-empty">-</span>';
+      return list.map((id) =>
+        '<span class="metric-chip metric-chip-err" title="' + esc(id) + '">' + esc(id) + '</span>'
+      ).join('');
     }
 
     function renderDiagnostics(diagText) {
@@ -1125,12 +1517,12 @@ export function renderRecoveryDialogHtml({
         const p = plugins[idx];
         const isLocked = Boolean(p.protected);
         const isRunning = isLocked || !p.disabled;
-        if (showDisabledOnly && isRunning) continue;
+        const isCulprit = culpritSet.has(p.id);
+        if (showFaultyOnly && !isCulprit) continue;
         if (q) {
           const hay = (String(p.id || '') + ' ' + String(p.name || '')).toLowerCase();
           if (!hay.includes(q)) continue;
         }
-        const isCulprit = culpritSet.has(p.id);
         const isBuiltin = !isLocked && p.pluginRole === 'builtin';
         const tagsHtml = [
           isCulprit ? '<span class="tag tag-culprit">' + esc(t.tagFaulty) + '</span>' : '',
@@ -1165,9 +1557,8 @@ export function renderRecoveryDialogHtml({
       return (
         '<div class="filter-bar">' +
           '<input type="search" class="filter-input" id="pluginFilterInput" value="' + esc(filterQuery) + '" placeholder="' + esc(t.filterPlaceholder) + '" aria-label="' + esc(t.filterPlaceholder) + '" />' +
-          '<button type="button" class="filter-link ' + (showDisabledOnly ? 'active' : '') + '" id="btnFilterDisabled">' + esc(t.filterDisabledOnly) + '</button>' +
           (hasCulprits
-            ? '<button type="button" class="filter-link" id="btnResetRecommended">' + esc(t.filterResetDefault) + '</button>'
+            ? '<button type="button" class="filter-link ' + (showFaultyOnly ? 'active' : '') + '" id="btnFilterFaulty">' + esc(t.filterFaultyOnly) + '</button>'
             : '') +
         '</div>' +
         '<div class="plugin-list" id="pluginListRows">' + buildPluginRowsHtml(plugins) + '</div>'
@@ -1240,20 +1631,16 @@ export function renderRecoveryDialogHtml({
           : culpritList.length > 0
             ? t.doneSelectHint
             : t.manualSelectHint;
-        const liveDiff = hasChecklist ? buildLiveDiff(activeList) : state.diffPreview;
-
         bodyHtml =
           '<h1>' + esc(resolvedTitle) + '</h1>' +
           '<p class="subhint">' + esc(resolvedHint) + '</p>' +
           '<div class="metrics">' +
-            '<div><div class="metric-label">' + esc(t.mCulprit) + '</div><div class="metric-value metric-err" title="' + esc(culpritSummary) + '">' + esc(culpritSummary) + '</div></div>' +
-            '<div><div class="metric-label">' + esc(t.mPreserved) + '</div><div class="metric-value metric-ok">' + esc(runningCount) + '/' + esc(totalCount) + '</div></div>' +
-            '<div><div class="metric-label">' + esc(t.mSteps) + '</div><div class="metric-value">' + esc((state.steps || []).length) + '</div></div>' +
+            '<div><div class="metric-label">' + esc(t.mCulprit) + (culpritList.length > 1 ? ' · ' + esc(culpritList.length) : '') + '</div><div class="metric-value metric-err metric-list" title="' + esc(culpritSummary) + '">' + renderMetricChips(culpritList) + '</div></div>' +
+            '<div><div class="metric-label">' + esc(t.mPreserved) + '</div><div class="metric-value metric-ok" id="metricPreserved">' + esc(runningCount) + '/' + esc(totalCount) + '</div></div>' +
           '</div>' +
           (hasChecklist ? renderPluginChecklist(activeList) : '') +
           (state.applyError ? '<div class="apply-error-banner">' + esc(state.applyError) + '</div>' : '') +
-          (state.selectionSaved && !state.applyError ? '<div class="apply-banner">' + esc(t.appliedNotice) + '</div>' : '') +
-          renderDiff(state.selectionSaved && state.diffPreview ? state.diffPreview : liveDiff);
+          (state.selectionSaved && !state.applyError ? '<div class="apply-banner">' + esc(t.appliedNotice) + '</div>' : '');
         footerLeft =
           '<button class="btn btn-ghost" id="btnClose">' + esc(t.btnExit) + '</button>';
         footerRight =
@@ -1275,9 +1662,8 @@ export function renderRecoveryDialogHtml({
           '<h1>' + esc(t.partialTitle) + '</h1>' +
           '<p class="subhint">' + esc(t.partialHint) + '</p>' +
           '<div class="metrics">' +
-            '<div><div class="metric-label">' + esc(t.mCulprit) + '</div><div class="metric-value metric-err" title="' + esc(partialList.join(', ')) + '">' + esc(partialList.join(', ') || '-') + '</div></div>' +
+            '<div><div class="metric-label">' + esc(t.mCulprit) + (partialList.length > 1 ? ' · ' + esc(partialList.length) : '') + '</div><div class="metric-value metric-err metric-list" title="' + esc(partialList.join(', ')) + '">' + renderMetricChips(partialList) + '</div></div>' +
             '<div><div class="metric-label">' + esc(t.mPreserved) + '</div><div class="metric-value">' + esc(runningCount) + '/' + esc(totalCount) + '</div></div>' +
-            '<div><div class="metric-label">' + esc(t.mSteps) + '</div><div class="metric-value">' + esc((state.steps || []).length) + '</div></div>' +
           '</div>' +
           renderDiagnostics(state.probeDiagnostics) +
           (hasChecklist ? renderPluginChecklist(activeList) : '') +
@@ -1306,8 +1692,7 @@ export function renderRecoveryDialogHtml({
         iconKind = 'ok';
         bodyHtml =
           '<h1>' + esc(t.restoredTitle) + '</h1>' +
-          '<p class="subhint">' + esc(t.restoredHint) + '</p>' +
-          (state.backupPath ? '<pre class="diffbox">' + esc(state.backupPath) + '</pre>' : '');
+          '<p class="subhint">' + esc(t.restoredHint) + '</p>';
         footerLeft =
           '<button class="btn btn-ghost" id="btnClose">' + esc(t.btnExit) + '</button>';
         footerRight =
@@ -1330,12 +1715,23 @@ export function renderRecoveryDialogHtml({
       }
 
       const hasFooter = Boolean(footerLeft || footerRight);
+      const winControlsHtml = SHELL
+        ? '<div class="win-controls">' +
+            '<button class="win-btn" id="btnWinMin" type="button" aria-label="' + esc(t.winMinimize) + '" title="' + esc(t.winMinimize) + '">' +
+              '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>' +
+            '</button>' +
+            '<button class="win-btn win-btn-close" id="btnWinClose" type="button" aria-label="' + esc(t.winClose) + '" title="' + esc(t.winClose) + '">' +
+              '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>' +
+            '</button>' +
+          '</div>'
+        : '';
       el.innerHTML =
         '<header class="card-header">' +
           '<div class="card-brand">' +
             iconSmallStatus(iconKind) +
             '<span>' + esc(t.winTitle) + '</span>' +
           '</div>' +
+          winControlsHtml +
         '</header>' +
         '<section class="body">' +
           '<div class="content-row">' +
@@ -1353,9 +1749,19 @@ export function renderRecoveryDialogHtml({
           : '');
 
       function tryCloseWindow() {
-        try { window.open('', '_self'); } catch {}
-        try { window.close(); } catch {}
-        setTimeout(() => { try { window.close(); } catch {} }, 80);
+        closeWindowFromPage();
+      }
+
+      async function relaunchAndClose() {
+        closingByProgram = true;
+        try { await post('/api/relaunch'); } catch {}
+        tryCloseWindow();
+      }
+
+      async function exitAndClose() {
+        closingByProgram = true;
+        try { await post('/api/close'); } catch {}
+        tryCloseWindow();
       }
 
       const bind = (id, fn) => { const b = document.getElementById(id); if (b) b.onclick = fn; };
@@ -1366,7 +1772,20 @@ export function renderRecoveryDialogHtml({
             if (draftPlugins && draftPlugins[idx] && !draftPlugins[idx].protected) {
               draftPlugins[idx].disabled = !chk.checked;
               state.selectionSaved = false;
-              render();
+              const nowRunning = !draftPlugins[idx].disabled;
+              const rowEl = chk.closest ? chk.closest('.plugin-row') : null;
+              const statusEl = rowEl ? rowEl.querySelector('.plugin-status') : null;
+              if (statusEl) {
+                statusEl.classList.toggle('status-running', nowRunning);
+                statusEl.classList.toggle('status-disabled', !nowRunning);
+                statusEl.innerHTML = '<span class="status-dot"></span>' + esc(nowRunning ? t.statusRunning : t.statusDisabled);
+              }
+              const metricEl = document.getElementById('metricPreserved');
+              if (metricEl) {
+                const list = draftPlugins || state.plugins || [];
+                const runningCount = list.filter((p) => p.protected || !p.disabled).length;
+                metricEl.textContent = runningCount + '/' + list.length;
+              }
             }
           };
         });
@@ -1383,30 +1802,14 @@ export function renderRecoveryDialogHtml({
           }
         };
       }
-      bind('btnFilterDisabled', () => {
-        showDisabledOnly = !showDisabledOnly;
-        render();
-      });
-      bind('btnResetRecommended', () => {
-        const culpritList = Array.isArray(state.culprits) && state.culprits.length
-          ? state.culprits
-          : (state.culprit ? [state.culprit] : []);
-        const culpritSet = new Set(culpritList);
-        const base = draftPlugins || state.plugins || [];
-        draftPlugins = base.map((p) =>
-          p.protected
-            ? { ...p, disabled: false }
-            : { ...p, disabled: Boolean(p.originallyDisabled || culpritSet.has(p.id)) }
-        );
-        state.selectionSaved = false;
-        filterQuery = '';
-        showDisabledOnly = false;
+      bind('btnFilterFaulty', () => {
+        showFaultyOnly = !showFaultyOnly;
         render();
       });
       bind('btnAuto', async () => {
         draftPlugins = null;
         filterQuery = '';
-        showDisabledOnly = false;
+        showFaultyOnly = false;
         await post('/api/auto-bisect');
         if (state.phase === 'running') {
           pollTimer = setTimeout(refresh, 200);
@@ -1418,8 +1821,7 @@ export function renderRecoveryDialogHtml({
         const enabledIds = list.filter((p) => p.protected || !p.disabled).map((p) => p.id);
         await post('/api/apply-selection', { disabledIds, enabledIds });
         if (state.selectionSaved && !state.applyError) {
-          await post('/api/close');
-          tryCloseWindow();
+          await relaunchAndClose();
           return;
         }
         if (Array.isArray(state.plugins) && state.plugins.length > 0) {
@@ -1430,8 +1832,7 @@ export function renderRecoveryDialogHtml({
       bind('btnRestore', async () => {
         await post('/api/restore');
         if (state.phase === 'restored') {
-          await post('/api/close');
-          tryCloseWindow();
+          await relaunchAndClose();
         }
       });
       bind('btnRelaunch', async () => {
@@ -1444,13 +1845,33 @@ export function renderRecoveryDialogHtml({
             return;
           }
         }
-        await post('/api/relaunch');
-        tryCloseWindow();
+        await relaunchAndClose();
       });
       bind('btnClose', async () => {
-        await post('/api/close');
-        tryCloseWindow();
+        await exitAndClose();
       });
+      if (SHELL) {
+        bind('btnWinMin', () => {
+          try {
+            if (window.bisectShell && typeof window.bisectShell.minimize === 'function') {
+              window.bisectShell.minimize();
+            }
+          } catch {}
+        });
+        bind('btnWinClose', async () => {
+          closingByProgram = true;
+          const payload = collectSelectionPayload();
+          try {
+            await fetch('/api/user-close', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Bisect-Token': BOOT.token },
+              body: JSON.stringify({ token: BOOT.token, selection: payload || {} }),
+              keepalive: true,
+            });
+          } catch {}
+          closeWindowFromPage();
+        });
+      }
       bind('btnCopy', async () => {
         try {
           await navigator.clipboard.writeText(buildClipboardReport());
@@ -1459,6 +1880,27 @@ export function renderRecoveryDialogHtml({
           setTimeout(() => { copied = false; render(); }, 1500);
         } catch {}
       });
+    }
+
+    function collectSelectionPayload() {
+      const list = draftPlugins || state.plugins || [];
+      if (!Array.isArray(list) || list.length === 0) return null;
+      return {
+        disabledIds: list.filter((p) => !p.protected && p.disabled).map((p) => p.id),
+        enabledIds: list.filter((p) => p.protected || !p.disabled).map((p) => p.id),
+      };
+    }
+
+    function closeWindowFromPage() {
+      if (SHELL && window.bisectShell && typeof window.bisectShell.close === 'function') {
+        try {
+          window.bisectShell.close();
+          return;
+        } catch {}
+      }
+      try { window.open('', '_self'); } catch {}
+      try { window.close(); } catch {}
+      setTimeout(() => { try { window.close(); } catch {} }, 80);
     }
 
     function centerWindow() {
@@ -1475,7 +1917,7 @@ export function renderRecoveryDialogHtml({
       } catch {}
     }
 
-    centerWindow();
+    if (!SHELL) centerWindow();
     if (!BOOT.previewMode) {
       setInterval(async () => {
         try {
@@ -1486,13 +1928,40 @@ export function renderRecoveryDialogHtml({
           if (res.ok) {
             const hb = await res.json();
             if (hb?.autoClosed) {
-              try { window.open('', '_self'); } catch {}
-              try { window.close(); } catch {}
+              closingByProgram = true;
+              closeWindowFromPage();
             }
           }
         } catch {}
       }, 1000);
     }
+
+    window.addEventListener('pagehide', () => {
+      if (closingByProgram || BOOT.previewMode) return;
+      const payload = collectSelectionPayload();
+      const bodyText = JSON.stringify({ token: BOOT.token, selection: payload || {} });
+      try {
+        const blob = new Blob([bodyText], { type: 'application/json' });
+        let queued = false;
+        if (typeof navigator.sendBeacon === 'function') {
+          queued = navigator.sendBeacon('/api/user-close', blob);
+        }
+        if (!queued && typeof fetch === 'function') {
+          // Fallback when the browser refuses a beacon: keepalive lets the
+          // close report survive page teardown without putting the token in a URL.
+          fetch('/api/user-close', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Bisect-Token': BOOT.token },
+            body: bodyText,
+            keepalive: true,
+          }).catch((err) => {
+            try { console.warn('[bisect] close report failed', err); } catch {}
+          });
+        }
+      } catch (err) {
+        try { console.warn('[bisect] close report could not be queued', err); } catch {}
+      }
+    });
 
     render();
   </script>
@@ -1545,6 +2014,28 @@ export async function startRecoveryUiServer({
     os.tmpdir(),
     `dsh-bisect-ui-window-${process.pid}-${token.slice(0, 8)}`,
   );
+  const electronAppDir = path.join(
+    os.tmpdir(),
+    `dsh-bisect-shell-${process.pid}-${token.slice(0, 8)}`,
+  );
+  const cleanupElectronAppDir = () => {
+    try {
+      fs.rmSync(electronAppDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch {
+      // best effort temp cleanup
+    }
+  };
+  const pruneTrackedAppWindows = () => {
+    for (let i = trackedAppWindows.length - 1; i >= 0; i -= 1) {
+      const item = trackedAppWindows[i];
+      const alive = Boolean(
+        item?.pid &&
+        isPidAlive(item.pid) &&
+        (!Number.isFinite(item.startedAt) || isSameProcess(item.pid, item.startedAt)),
+      );
+      if (!alive) trackedAppWindows.splice(i, 1);
+    }
+  };
   const closeTrackedAppWindows = () => {
     for (const item of trackedAppWindows) {
       try {
@@ -1560,6 +2051,7 @@ export async function startRecoveryUiServer({
         // ignore
       }
     }
+    trackedAppWindows.length = 0;
   };
   const actionPromise = new Promise((resolve) => {
     resolveAction = (payload) => {
@@ -1585,6 +2077,41 @@ export async function startRecoveryUiServer({
         }
       });
     });
+
+  const applySelectionIds = async (body) => {
+    const disabledIds = Array.isArray(body?.disabledIds) ? body.disabledIds.map(String) : [];
+    const enabledIds = Array.isArray(body?.enabledIds) ? body.enabledIds.map(String) : [];
+    state.applyError = '';
+    state.selectionSaved = false;
+    if (typeof onApplySelection === 'function') {
+      try {
+        const resApply = await onApplySelection({ disabledIds, enabledIds });
+        if (resApply?.error) {
+          state.applyError = String(resApply.error);
+          state.selectionSaved = false;
+          return false;
+        }
+        if (resApply) {
+          if (Array.isArray(resApply.plugins)) state.plugins = resApply.plugins;
+          if (typeof resApply.diffPreview === 'string') state.diffPreview = resApply.diffPreview;
+          if (typeof resApply.backupPath === 'string') state.backupPath = resApply.backupPath;
+          if (typeof resApply.preservedCount === 'number') state.preservedCount = resApply.preservedCount;
+          if (typeof resApply.totalPlugins === 'number') state.totalPlugins = resApply.totalPlugins;
+        }
+      } catch (err) {
+        state.applyError = err?.message ? String(err.message) : 'Failed to save selection';
+        state.selectionSaved = false;
+        return false;
+      }
+    } else {
+      const disabledSet = new Set(disabledIds);
+      state.plugins = (state.plugins || []).map((p) =>
+        p.protected ? { ...p, disabled: false } : { ...p, disabled: disabledSet.has(p.id) },
+      );
+    }
+    state.selectionSaved = true;
+    return true;
+  };
 
   const server = http.createServer(async (req, res) => {
     const reqPath = (req.url || '/').split('?')[0];
@@ -1630,7 +2157,16 @@ export async function startRecoveryUiServer({
     }
 
     const reqToken = req.headers['x-bisect-token'];
-    if (reqToken !== token) {
+    const isUserClose = req.method === 'POST' && reqPath === '/api/user-close';
+    let userCloseBody = null;
+    if (isUserClose && reqToken !== token) {
+      // pagehide cannot set request headers, so the close beacon carries its
+      // token in the POST body instead of the URL query string.
+      userCloseBody = await readJsonBody(req);
+    }
+    const userCloseToken =
+      userCloseBody && typeof userCloseBody.token === 'string' ? userCloseBody.token : '';
+    if (reqToken !== token && !(isUserClose && userCloseToken === token)) {
       sendJson(403, { error: 'invalid_token' });
       return;
     }
@@ -1734,45 +2270,34 @@ export async function startRecoveryUiServer({
     }
 
     if (req.method === 'POST' && reqPath === '/api/apply-selection') {
-      const body = await readJsonBody(req);
-      const disabledIds = Array.isArray(body.disabledIds) ? body.disabledIds.map(String) : [];
-      const enabledIds = Array.isArray(body.enabledIds) ? body.enabledIds.map(String) : [];
-      state.applyError = '';
-      if (typeof onApplySelection === 'function') {
-        try {
-          const resApply = await onApplySelection({ disabledIds, enabledIds });
-          if (resApply?.error) {
-            state.applyError = String(resApply.error);
-            state.selectionSaved = false;
-            sendJson(200, state);
-            return;
-          }
-          if (resApply) {
-            if (Array.isArray(resApply.plugins)) state.plugins = resApply.plugins;
-            if (typeof resApply.diffPreview === 'string') state.diffPreview = resApply.diffPreview;
-            if (typeof resApply.backupPath === 'string') state.backupPath = resApply.backupPath;
-            if (typeof resApply.preservedCount === 'number') state.preservedCount = resApply.preservedCount;
-            if (typeof resApply.totalPlugins === 'number') state.totalPlugins = resApply.totalPlugins;
-          }
-        } catch (err) {
-          state.applyError = err?.message ? String(err.message) : 'Failed to save selection';
-          state.selectionSaved = false;
-          sendJson(200, state);
-          return;
-        }
-      } else {
-        const disabledSet = new Set(disabledIds);
-        state.plugins = (state.plugins || []).map((p) =>
-          p.protected ? { ...p, disabled: false } : { ...p, disabled: disabledSet.has(p.id) },
-        );
+      if (state.phase === 'auto_closed') {
+        sendJson(200, state);
+        return;
       }
-      state.selectionSaved = true;
-      sendJson(200, state);
+      const body = await readJsonBody(req);
+      if (state.phase === 'auto_closed') {
+        sendJson(200, state);
+        return;
+      }
+      const applied = await applySelectionIds(body);
+      if (state.phase === 'auto_closed') {
+        sendJson(200, state);
+        return;
+      }
+      sendJson(applied ? 200 : 500, { ...state, ok: Boolean(applied) });
       return;
     }
 
     if (req.method === 'POST' && reqPath === '/api/restore') {
+      if (state.phase === 'auto_closed') {
+        sendJson(200, state);
+        return;
+      }
       const restored = (await onRestore?.()) || { restored: false };
+      if (state.phase === 'auto_closed') {
+        sendJson(200, state);
+        return;
+      }
       if (restored.restored) {
         state.phase = 'restored';
         state.backupPath = restored.backupPath || '';
@@ -1783,14 +2308,49 @@ export async function startRecoveryUiServer({
       return;
     }
 
+    if (req.method === 'POST' && reqPath === '/api/user-close') {
+      // X-close is a draft discard unless the user previously applied a fix.
+      // Never auto-apply the untouched draft here: doing so relaunched into the
+      // same crash forever and stacked up recovery windows.
+      if (state.phase === 'auto_closed') {
+        sendJson(200, state);
+        return;
+      }
+      const closeBody = userCloseBody || (await readJsonBody(req));
+      if (state.phase === 'auto_closed') {
+        sendJson(200, state);
+        return;
+      }
+      const selection = closeBody && typeof closeBody.selection === 'object' && closeBody.selection
+        ? closeBody.selection
+        : (closeBody || {});
+      // The draft is informational only here; never auto-apply it on close.
+      void selection;
+      const applied = state.selectionSaved === true || state.phase === 'restored';
+      state.phase = applied ? 'relaunching' : 'cancelled';
+      sendJson(200, state);
+      resolveAction({ action: applied ? 'relaunch' : 'cancelled', state: { ...state } });
+      setTimeout(() => server.close(), 120);
+      return;
+    }
+
     if (req.method === 'POST' && reqPath === '/api/relaunch') {
-      sendJson(200, { ...state, phase: 'cancelled' });
+      if (state.phase === 'auto_closed') {
+        sendJson(200, state);
+        return;
+      }
+      state.phase = 'relaunching';
+      sendJson(200, state);
       resolveAction({ action: 'relaunch', state: { ...state } });
       setTimeout(() => server.close(), 120);
       return;
     }
 
     if (req.method === 'POST' && reqPath === '/api/close') {
+      if (state.phase === 'auto_closed') {
+        sendJson(200, state);
+        return;
+      }
       state.phase = 'cancelled';
       sendJson(200, state);
       resolveAction({ action: 'cancelled', state: { ...state } });
@@ -1802,10 +2362,27 @@ export async function startRecoveryUiServer({
   });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  server.on('close', () => {
+    const timer = setTimeout(cleanupElectronAppDir, 1500);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
   const addr = server.address();
   const url = `http://127.0.0.1:${addr.port}/`;
-  const openWindow = () =>
-    openLocalUrl(url, {
+  // Only one recovery window may exist for this server instance. The wake
+  // monitor polls frequently, so also throttle failed/not-yet-heartbeating opens.
+  const WINDOW_OPEN_MIN_INTERVAL_MS = 5000;
+  let lastOpenAttemptAt = 0;
+  const openWindow = ({ force = false } = {}) => {
+    pruneTrackedAppWindows();
+    if (!force && trackedAppWindows.length > 0) return false;
+    const nowMs = Date.now();
+    if (!force && lastOpenAttemptAt && nowMs - lastOpenAttemptAt < WINDOW_OPEN_MIN_INTERVAL_MS) {
+      return false;
+    }
+    lastOpenAttemptAt = nowMs;
+    return openLocalUrl(url, {
+      preferElectronShell: true,
+      electronAppDir,
       windowWidth: 600,
       windowHeight: 500,
       userDataDir: windowUserDataDir,
@@ -1816,9 +2393,10 @@ export async function startRecoveryUiServer({
         trackedAppWindows.push({ pid, startedAt: Number.isFinite(startedAt) ? startedAt : null });
       },
     });
+  };
 
   if (openBrowser) {
-    openWindow();
+    openWindow({ force: true });
   }
 
   return {
@@ -1854,6 +2432,7 @@ export async function startRecoveryUiServer({
     close: () =>
       new Promise((resolve) => {
         resolveAction({ action: 'closed', state: { ...state } });
+        closeTrackedAppWindows();
         server.close(() => resolve());
       }),
   };

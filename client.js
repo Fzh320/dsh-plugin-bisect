@@ -234,6 +234,17 @@ window.__ModuleLoader__.load({
               autoStart: Boolean(accepted && consentGuard && consentAutoStart),
             }),
           });
+          if (res.status === 409) {
+            try { await refresh(); } catch {}
+            setConsentDismissed(true);
+            setStatus((prev) => ({
+              ...prev,
+              consentPending: false,
+              busy: false,
+              lastError: '',
+            }));
+            return;
+          }
           if (!res.ok) throw new Error('HTTP ' + res.status);
           const data = await res.json();
           setStatus((prev) => ({
@@ -265,16 +276,20 @@ window.__ModuleLoader__.load({
         } finally {
           setConsentSaving(false);
         }
-      }, [consentAutoStart, consentGuard, consentSaving]);
+      }, [consentAutoStart, consentGuard, consentSaving, refresh]);
 
       const onOpenSetup = useCallback(async () => {
+        if (status.consentPending) {
+          setConsentDismissed(false);
+          return;
+        }
         setStatus((prev) => ({ ...prev, firstRunNoticePending: false, noticeDismissed: true }));
         try {
           await fetch(OPEN_SETUP_ROUTE, { method: 'POST' });
         } catch {
           // ignore offline error
         }
-      }, []);
+      }, [status.consentPending]);
 
       const active = Boolean(status.enabled);
       const isRunning = !status.unreachable && active && Boolean(status.running);
@@ -391,13 +406,98 @@ window.__ModuleLoader__.load({
             cursor: status.busy ? 'wait' : 'pointer',
             opacity: status.busy ? 0.72 : 1,
             whiteSpace: 'nowrap',
-            flexShrink: 0,
+            flexShrink: 1,
+            minWidth: 0,
+            maxWidth: '100%',
             transition: 'background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease',
           },
         },
         h(ShieldGlyph, { state: visualState }),
-        h('span', null, label),
+        h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 } }, label),
       );
+
+      const gearBtn = h(
+        'button',
+        {
+          type: 'button',
+          onClick: onOpenSetup,
+          title: isEn ? 'Guard settings' : '守护设置',
+          'aria-label': isEn ? 'Guard settings' : '守护设置',
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            width: '28px',
+            height: '28px',
+            padding: 0,
+            borderRadius: '7px',
+            border: '1px solid transparent',
+            background: 'transparent',
+            color: 'inherit',
+            cursor: 'pointer',
+            flexShrink: 0,
+            opacity: 0.72,
+          },
+        },
+        h(
+          'svg',
+          {
+            width: 14,
+            height: 14,
+            viewBox: '0 0 24 24',
+            fill: 'none',
+            stroke: 'currentColor',
+            strokeWidth: 1.7,
+            strokeLinecap: 'round',
+            strokeLinejoin: 'round',
+            'aria-hidden': 'true',
+            style: { flexShrink: 0 },
+          },
+          h('circle', { cx: 12, cy: 12, r: 3 }),
+          h('path', {
+            d: 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z',
+          }),
+        ),
+      );
+      const controls = h(
+        'div',
+        {
+          'data-dsh-bisect-guard-controls': '1',
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '2px',
+            minWidth: 0,
+            maxWidth: '100%',
+            flex: '0 1 auto',
+          },
+        },
+        mainBtn,
+        gearBtn,
+      );
+
+      useEffect(() => {
+        if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return undefined;
+        const host = document.querySelector('[data-dsh-bisect-guard-controls]');
+        const parent = host && host.parentElement;
+        if (!parent || !parent.style) return undefined;
+        const prev = {
+          flexWrap: parent.style.flexWrap,
+          alignItems: parent.style.alignItems,
+          rowGap: parent.style.rowGap,
+          columnGap: parent.style.columnGap,
+        };
+        parent.style.flexWrap = 'wrap';
+        parent.style.alignItems = 'center';
+        parent.style.rowGap = '4px';
+        parent.style.columnGap = '4px';
+        return () => {
+          parent.style.flexWrap = prev.flexWrap;
+          parent.style.alignItems = prev.alignItems;
+          parent.style.rowGap = prev.rowGap;
+          parent.style.columnGap = prev.columnGap;
+        };
+      }, []);
 
       const showConsent =
         Boolean(status.consentPending) &&
@@ -405,7 +505,7 @@ window.__ModuleLoader__.load({
         !status.unreachable &&
         !status.loading;
       if (!showConsent) {
-        return mainBtn;
+        return controls;
       }
 
       const consentCheckboxStyle = { display: 'flex', alignItems: 'flex-start', gap: '8px', marginBottom: '10px', cursor: 'pointer' };
@@ -547,7 +647,7 @@ window.__ModuleLoader__.load({
         ),
       );
 
-      return h(React.Fragment, null, mainBtn, consentModal);
+      return h(React.Fragment, null, controls, consentModal);
     }
 
     return {

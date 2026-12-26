@@ -95,7 +95,7 @@ export function createPluginActions(config = {}) {
       const enableGuard = accepted && choice.enableGuard !== false;
       const autoStart = accepted && Boolean(choice.autoStart);
       const allowOsWrite = Boolean(config.autoStartDir) || !process.env.NODE_TEST_CONTEXT;
-      completeFirstRunConsent(target.dshHome, {
+      const outcome = completeFirstRunConsent(target.dshHome, {
         accepted,
         enableGuard,
         autoStart,
@@ -105,9 +105,25 @@ export function createPluginActions(config = {}) {
         cliPath: baseLauncherOptions.cliPath,
         allowOsAutoStart: allowOsWrite,
       });
+      if (!outcome || outcome.ok === false) {
+        const status = getWatchdogStatus(target.dshHome);
+        return {
+          ...status,
+          ok: false,
+          error:
+            outcome?.outcome === 'already_resolved'
+              ? 'consent_already_resolved'
+              : 'invalid_consent_request',
+          outcome: outcome?.outcome || 'invalid_request',
+          accepted: Boolean(status.consentAcknowledgedAt),
+          enableGuard: Boolean(status.enabled),
+          autoStart: Boolean(status.autoStart),
+          spawned: false,
+        };
+      }
       let spawnInfo = null;
       let spawnError = '';
-      if (enableGuard) {
+      if (enableGuard && outcome.outcome === 'accepted') {
         try {
           spawnInfo = spawnWatchdogSidecar({
             dshHome: target.dshHome,
@@ -411,6 +427,9 @@ export function apply(ctx, config = {}) {
     },
   });
 
+  // Serialize first-run consent transitions so simultaneous submissions cannot
+  // both observe consentPending=true; later calls get the explicit 409 result.
+  let consentQueue = Promise.resolve();
   mountRoute({
     path: '/api/dsh-bisect.consent',
     methods: ['POST'],
@@ -425,7 +444,26 @@ export function apply(ctx, config = {}) {
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         return jsonResponse({ ok: false, error: 'invalid_body' }, 400);
       }
-      return jsonResponse(actions.completeConsent(body));
+      for (const key of ['accepted', 'enableGuard', 'autoStart']) {
+        if (Object.prototype.hasOwnProperty.call(body, key) && typeof body[key] !== 'boolean') {
+          return jsonResponse({ ok: false, error: 'invalid_body' }, 400);
+        }
+      }
+      let result;
+      try {
+        result = await (consentQueue = consentQueue
+          .catch(() => {})
+          .then(() => actions.completeConsent(body)));
+      } catch (err) {
+        return jsonResponse(
+          { ok: false, error: 'consent_failed', message: err?.message ? String(err.message) : 'consent failed' },
+          500,
+        );
+      }
+      if (result?.ok === false) {
+        return jsonResponse(result, result.error === 'consent_already_resolved' ? 409 : 400);
+      }
+      return jsonResponse(result);
     },
   });
 
@@ -444,8 +482,8 @@ export function apply(ctx, config = {}) {
     fetch: async () => {
       actions.ackNotice();
       if (activeSetupUi) {
-        await activeSetupUi.close().catch(() => {});
-        activeSetupUi = null;
+        try { activeSetupUi.focus?.(); } catch {}
+        return jsonResponse({ ok: true, url: activeSetupUi.url });
       }
       activeSetupUi = await actions.openSetupUi({ openBrowser: config.openBrowser ?? true });
       activeSetupUi.waitForClose().finally(() => {
