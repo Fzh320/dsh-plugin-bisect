@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -253,6 +254,7 @@ export function spawnWatchdogSidecar({
   let child;
   try {
     child = spawnFn(nodeBin, args, {
+      cwd: os.tmpdir(),
       detached: true,
       stdio: 'ignore',
       windowsHide: true,

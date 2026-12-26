@@ -294,27 +294,60 @@ export function restoreLatestBackup(profileDir) {
 }
 
 function copyDirSyncRecursive(srcDir, destDir) {
-  fs.mkdirSync(destDir, { recursive: true });
-  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  try {
+    fs.mkdirSync(destDir, { recursive: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (
+      ISOLATED_ROOT_SKIP.has(entry.name) ||
+      entry.name.startsWith(BAK_PREFIX) ||
+      entry.name.endsWith('.bak')
+    ) {
+      continue;
+    }
     const srcPath = path.join(srcDir, entry.name);
     const destPath = path.join(destDir, entry.name);
-    if (entry.isDirectory()) {
-      copyDirSyncRecursive(srcPath, destPath);
-    } else if (entry.isSymbolicLink()) {
-      const linkTarget = fs.readlinkSync(srcPath);
-      if (process.platform === 'win32') {
-        let isDirLink = false;
-        try {
-          isDirLink = fs.statSync(srcPath).isDirectory();
-        } catch {
-          isDirLink = false;
+    if (entry.isSymbolicLink()) {
+      try {
+        const linkTarget = fs.readlinkSync(srcPath);
+        if (process.platform === 'win32') {
+          let isDirLink = false;
+          try {
+            isDirLink = fs.statSync(srcPath).isDirectory();
+          } catch {
+            isDirLink = false;
+          }
+          fs.symlinkSync(linkTarget, destPath, isDirLink ? 'junction' : 'file');
+        } else {
+          fs.symlinkSync(linkTarget, destPath);
         }
-        fs.symlinkSync(linkTarget, destPath, isDirLink ? 'junction' : 'file');
-      } else {
-        fs.symlinkSync(linkTarget, destPath);
+      } catch {
+        // Ignore broken or permission-restricted symlinks/junctions
       }
-    } else {
-      fs.copyFileSync(srcPath, destPath);
+      continue;
+    }
+    let stat;
+    try {
+      stat = fs.statSync(srcPath);
+    } catch {
+      continue;
+    }
+    if (stat.isDirectory()) {
+      copyDirSyncRecursive(srcPath, destPath);
+    } else if (stat.isFile()) {
+      try {
+        fs.copyFileSync(srcPath, destPath);
+      } catch {
+        // Ignore locked or transient Windows files
+      }
     }
   }
 }
@@ -462,37 +495,54 @@ export function createIsolatedDshHome({ sourceDshHome, profile, yaml }) {
 
   const sourceProfileDir = path.join(sourceDshHome, 'profiles', profile);
   if (fs.existsSync(sourceProfileDir)) {
-    for (const entry of fs.readdirSync(sourceProfileDir, { withFileTypes: true })) {
+    let profileEntries = [];
+    try {
+      profileEntries = fs.readdirSync(sourceProfileDir, { withFileTypes: true });
+    } catch {
+      profileEntries = [];
+    }
+    for (const entry of profileEntries) {
       if (
         entry.name === PATCH_FILENAME ||
         entry.name.startsWith(BAK_PREFIX) ||
-        entry.name === 'logs' ||
-        entry.name === 'electron-userdata' ||
-        entry.name === 'SingletonLock' ||
-        entry.name === 'SingletonCookie' ||
-        entry.name === 'SingletonSocket' ||
-        entry.name === 'lockfile'
+        entry.name.endsWith('.bak') ||
+        ISOLATED_ROOT_SKIP.has(entry.name)
       ) {
         continue;
       }
       const srcPath = path.join(sourceProfileDir, entry.name);
       const destPath = path.join(targetProfileDir, entry.name);
-      if (entry.name === 'node_modules' && (entry.isDirectory() || entry.isSymbolicLink())) {
-        try {
-          fs.symlinkSync(
-            srcPath,
-            destPath,
-            process.platform === 'win32' ? 'junction' : 'dir',
-          );
-          continue;
-        } catch {
-          // Fall back to copy if symlink/junction is disallowed
-        }
+      let stat;
+      try {
+        stat = fs.statSync(srcPath);
+      } catch {
+        // Skip broken symlinks/junctions or unreadable entries safely
+        continue;
       }
-      if (entry.isDirectory()) {
-        copyDirSyncRecursive(srcPath, destPath);
-      } else {
-        fs.copyFileSync(srcPath, destPath);
+      if (stat.isDirectory()) {
+        if (entry.name === 'node_modules' || entry.name === 'bundles' || entry.name === 'plugins') {
+          try {
+            fs.symlinkSync(
+              srcPath,
+              destPath,
+              process.platform === 'win32' ? 'junction' : 'dir',
+            );
+            continue;
+          } catch {
+            // Fall back to copy if symlink/junction is disallowed
+          }
+        }
+        try {
+          copyDirSyncRecursive(srcPath, destPath);
+        } catch {
+          // ignore locked/unreadable profile subdirectory
+        }
+      } else if (stat.isFile()) {
+        try {
+          fs.copyFileSync(srcPath, destPath);
+        } catch {
+          // ignore locked/unreadable profile file (e.g. Windows EBUSY)
+        }
       }
     }
   }
@@ -501,7 +551,11 @@ export function createIsolatedDshHome({ sourceDshHome, profile, yaml }) {
   return {
     tempHome,
     cleanup() {
-      fs.rmSync(tempHome, { recursive: true, force: true });
+      try {
+        fs.rmSync(tempHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+      } catch {
+        // ignore delayed Windows file locks after probe process exits
+      }
     },
   };
 }
@@ -570,6 +624,7 @@ function buildProbeRunner({
         DSH_HOME: isolated.tempHome,
         DSH_ELECTRON_USERDATA: isolatedElectronUserData,
         DSH_BISECT_PROBE: '1',
+        ELECTRON_NO_ATTACH_CONSOLE: '1',
       };
       const crashLogDirs = resolveCrashLogDirs({
         dshHome: isolated.tempHome,
@@ -1746,7 +1801,7 @@ export async function openSetupUi({
     platform,
     openBrowser,
     cliPath: CLI_ENTRY_PATH,
-    version: '0.4.5',
+    version: '0.4.6',
     getDoctorSummary: () =>
       runDoctor({ dshHome: target.dshHome, profile: target.profile, lang }),
     buildLauncherPreview: (opts) => buildGuardLauncherSpec(opts),
@@ -2014,21 +2069,23 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   if (opts.watch) {
-    const launchToUse =
+    const explicitLaunchCmd =
       opts.launchCmd ||
       (opts.cmdArgs.length ? opts.cmdArgs.join(' ') : '') ||
       process.env.DSH_LAUNCH_CMD ||
-      (detectDshLaunchCandidates({ dshHome: target.dshHome, platform: process.platform })[0]?.cmd) ||
       '';
-
-    const launchTokens = launchToUse ? splitCommandString(launchToUse) : [];
+    const startupDetectedBinary =
+      detectDshLaunchCandidates({ dshHome: target.dshHome, platform: process.platform }).find((c) => c.exists)?.cmd ||
+      '';
+    const initialLaunchCmd = explicitLaunchCmd || startupDetectedBinary || '';
+    const initialLaunchTokens = initialLaunchCmd ? splitCommandString(initialLaunchCmd) : [];
     let activeUi = null;
     let outcome;
     try {
       outcome = await runWatchdogLoop({
       dshHome: target.dshHome,
       profile: target.profile,
-      cmdArgs: launchTokens,
+      cmdArgs: initialLaunchTokens,
       targetPid: opts.watchPid !== undefined ? opts.watchPid : 0,
       onCrashDetected: async (crash) => {
         const source = loadSourcePatch({
@@ -2048,6 +2105,15 @@ export async function main(argv = process.argv.slice(2)) {
             // ignore
           }
         }
+        const crashDetectedBinary = !explicitLaunchCmd
+          ? detectDshLaunchCandidates({
+              dshHome: target.dshHome,
+              platform: process.platform,
+              logText: crashLogText,
+            }).find((c) => c.exists)?.cmd || ''
+          : '';
+        const effectiveLaunchCmd = explicitLaunchCmd || crashDetectedBinary || startupDetectedBinary || '';
+        const effectiveLaunchTokens = effectiveLaunchCmd ? splitCommandString(effectiveLaunchCmd) : [];
         const buildPluginsList = (yamlText, disableSet) => {
           const parsed = parseCordisPatch(yamlText || '');
           return mergeProfilePlugins(parsed.entries, bundlePlugins)
@@ -2080,10 +2146,10 @@ export async function main(argv = process.argv.slice(2)) {
             );
 
             // 1. If we have a launch command or checkCmd, run real 3-layer multi-culprit bisect in os.tmpdir()
-            const canProbe = Boolean(launchToUse || opts.checkCmd);
+            const canProbe = Boolean(effectiveLaunchCmd || opts.checkCmd);
             if (canProbe) {
               const runner = buildProbeRunner({
-                cmdArgs: launchTokens,
+                cmdArgs: effectiveLaunchTokens,
                 checkCmd: opts.checkCmd,
                 sourceDshHome: target.dshHome,
                 profile: target.profile,
@@ -2276,10 +2342,12 @@ export async function main(argv = process.argv.slice(2)) {
         activeUi = ui;
         const actionResult = await ui.waitForAction();
         activeUi = null;
-        if (actionResult && actionResult.action === 'relaunch' && launchTokens.length > 0) {
-          const inv = normalizeSpawnInvocation(launchTokens[0], launchTokens.slice(1), {
-            shell: false,
-          });
+        if (actionResult && actionResult.action === 'relaunch' && effectiveLaunchTokens.length > 0) {
+          const inv = normalizeSpawnInvocation(
+            effectiveLaunchTokens[0],
+            effectiveLaunchTokens.slice(1),
+            { shell: false },
+          );
           const relaunchEnv = { ...process.env, DSH_HOME: target.dshHome };
           // Crucial: never leak ELECTRON_RUN_AS_NODE=1 into the relaunched DSH desktop app
           delete relaunchEnv.ELECTRON_RUN_AS_NODE;

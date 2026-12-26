@@ -10,7 +10,11 @@ import {
   getGuardLauncherStatus,
   removeGuardLauncher,
 } from './launcher.mjs';
-import { openLocalUrl } from './recovery-ui.mjs';
+import {
+  APP_ICON_LINK_TAGS,
+  handleAppIconRequest,
+  openLocalUrl,
+} from './recovery-ui.mjs';
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -48,6 +52,7 @@ export function renderSetupDialogHtml({
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  ${APP_ICON_LINK_TAGS}
   <title>${escapeHtml(title)}</title>
   <style>
     :root {
@@ -106,68 +111,29 @@ export function renderSetupDialogHtml({
       }
     }
     * { box-sizing: border-box; }
-    body {
+    html, body {
       margin: 0;
+      padding: 0;
       min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 24px;
-      background: var(--canvas);
+      background: var(--surface);
       color: var(--ink);
       font-family: var(--sans);
       -webkit-font-smoothing: antialiased;
     }
     .panel {
       width: 100%;
-      max-width: 680px;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
       background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      box-shadow: var(--shadow);
-      overflow: hidden;
     }
-    .topbar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      height: 46px;
-      padding: 0 14px 0 20px;
-      border-bottom: 1px solid var(--divider);
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 13.5px;
-      font-weight: 600;
-      letter-spacing: -0.01em;
-    }
-    .topbar-right {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .meta {
+    .kicker {
       font-family: var(--mono);
-      font-size: 11.5px;
+      font-size: 11px;
       color: var(--ink-muted);
+      margin-bottom: 4px;
     }
-    .win-close {
-      appearance: none;
-      border: none;
-      background: transparent;
-      width: 28px;
-      height: 28px;
-      border-radius: 6px;
-      color: var(--ink-muted);
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .win-close:hover { background: var(--hover); color: var(--ink); }
-    .body { padding: 22px 24px; }
+    .body { flex: 1; padding: 20px 24px 18px; }
     h1 {
       margin: 0;
       font-size: 18px;
@@ -326,12 +292,13 @@ export function renderSetupDialogHtml({
       word-break: break-all;
     }
     .footer {
+      margin-top: auto;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 14px 20px;
+      padding: 12px 24px;
       background: var(--subtle);
       border-top: 1px solid var(--divider);
     }
@@ -452,8 +419,7 @@ export function renderSetupDialogHtml({
       const el = document.getElementById('app');
       if (closed) {
         el.innerHTML =
-          '<div class="topbar"><div class="brand">dsh-plugin-bisect</div><div class="topbar-right"><span class="meta">127.0.0.1</span></div></div>' +
-          '<section class="body"><h1>' + esc(t.closedTitle) + '</h1><p class="subhint">' + esc(t.closedSub) + '</p></section>';
+          '<section class="body"><div class="kicker">dsh-plugin-bisect · 127.0.0.1</div><h1>' + esc(t.closedTitle) + '</h1><p class="subhint">' + esc(t.closedSub) + '</p></section>';
         return;
       }
 
@@ -474,20 +440,8 @@ export function renderSetupDialogHtml({
         : t.notInstalled;
 
       el.innerHTML =
-        '<div class="topbar">' +
-          '<div class="brand">' +
-            '<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">' +
-              '<circle cx="8" cy="8" r="7" fill="' + (launcher.exists ? '#059669' : '#0f172a') + '"/>' +
-              '<path d="M5 8.2L7 10.2L11 6" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>' +
-            '</svg>' +
-            '<span>dsh-plugin-bisect · v' + esc(state.version || '0.4.5') + '</span>' +
-          '</div>' +
-          '<div class="topbar-right">' +
-            '<span class="meta">127.0.0.1 · setup</span>' +
-            '<button class="win-close" id="btnCloseTop" aria-label="Close">✕</button>' +
-          '</div>' +
-        '</div>' +
         '<section class="body">' +
+          '<div class="kicker">dsh-plugin-bisect · v' + esc(state.version || '0.4.6') + ' · 127.0.0.1</div>' +
           '<h1>' + esc(t.title) + '</h1>' +
           '<p class="subhint">' + esc(t.subtitle) + '</p>' +
           '<div class="summary">' +
@@ -573,7 +527,6 @@ export function renderSetupDialogHtml({
         closed = true;
         render();
       };
-      document.getElementById('btnCloseTop').onclick = () => document.getElementById('btnClose').click();
     }
 
     render();
@@ -596,7 +549,7 @@ export async function startSetupUiServer({
   platform = process.platform,
   openBrowser = true,
   cliPath,
-  version = '0.4.5',
+  version = '0.4.6',
   getDoctorSummary,
   buildLauncherPreview = buildGuardLauncherSpec,
   onRestoreBackup,
@@ -703,6 +656,10 @@ export async function startSetupUiServer({
       res.end(JSON.stringify(data));
     };
 
+    if (handleAppIconRequest(req, res, reqPath)) {
+      return;
+    }
+
     if (req.method === 'GET' && reqPath === '/') {
       const html = renderSetupDialogHtml({
         token,
@@ -714,7 +671,7 @@ export async function startSetupUiServer({
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy':
-          "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
+          "default-src 'none'; img-src 'self' data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
       });
       res.end(html);
       return;
@@ -871,7 +828,7 @@ export async function startSetupUiServer({
   const url = `http://127.0.0.1:${addr.port}/`;
 
   if (openBrowser) {
-    openLocalUrl(url);
+    openLocalUrl(url, { windowWidth: 640, windowHeight: 680 });
   }
 
   return {

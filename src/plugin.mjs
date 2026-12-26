@@ -50,11 +50,13 @@ export function createPluginActions(config = {}) {
     platform: config.platform || process.platform,
     dshHome: target.dshHome,
   });
+  const detectedBinary = detectedCandidates.find((c) => c.exists)?.cmd || '';
   const resolvedLaunchCmd =
     config.launchCmd ||
     process.env.DSH_LAUNCH_CMD ||
     detectedCandidates[0]?.cmd ||
     'dsh';
+  const watchdogLaunchCmd = config.launchCmd || process.env.DSH_LAUNCH_CMD || detectedBinary || '';
 
   const baseLauncherOptions = {
     platform: config.platform || process.platform,
@@ -88,7 +90,7 @@ export function createPluginActions(config = {}) {
             targetPid,
             lang: baseLauncherOptions.lang,
             cliPath: baseLauncherOptions.cliPath,
-            launchCmd: baseLauncherOptions.launchCmd,
+            launchCmd: watchdogLaunchCmd,
             spawnFn: config.spawnFn,
           });
         } catch (err) {
@@ -123,7 +125,7 @@ export function createPluginActions(config = {}) {
         targetPid,
         lang: baseLauncherOptions.lang,
         cliPath: baseLauncherOptions.cliPath,
-        launchCmd: baseLauncherOptions.launchCmd,
+        launchCmd: watchdogLaunchCmd,
         spawnFn: config.spawnFn,
       });
     },

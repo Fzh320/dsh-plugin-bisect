@@ -105,6 +105,8 @@ export function detectDshLaunchCandidates({
   platform = process.platform,
   dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh'),
   cwd = process.cwd(),
+  execPath = process.execPath,
+  logText = '',
 } = {}) {
   const candidates = [];
   const seen = new Set();
@@ -121,6 +123,50 @@ export function detectDshLaunchCandidates({
 
   const probePaths = [];
   const homeParent = dshHome ? path.dirname(path.resolve(dshHome)) : '';
+
+  const binNames =
+    platform === 'win32'
+      ? ['DeepSeek Harness.exe']
+      : platform === 'darwin'
+        ? ['DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness', 'DeepSeek Harness']
+        : ['deepseek-harness', 'DeepSeek Harness'];
+
+  if (execPath) {
+    const execBase = path.basename(execPath).toLowerCase();
+    if (execBase.includes('deepseek') || execBase.includes('dsh')) {
+      probePaths.push(execPath);
+    }
+    const execDir = path.dirname(execPath);
+    for (const binName of binNames) {
+      probePaths.push(path.join(execDir, binName));
+    }
+  }
+
+  if (logText) {
+    const asarRegex = /file:\/\/\/([A-Za-z]:\/[^\s)'"]+?|(?!\/?[A-Za-z]:)[^\s)'"]+?)\/resources\/app\.asar/gi;
+    let m;
+    while ((m = asarRegex.exec(String(logText))) !== null) {
+      let decoded = m[1];
+      try {
+        decoded = decodeURIComponent(m[1]);
+      } catch {
+        // keep raw path segment if URI percent-encoding is malformed
+      }
+      const appDir =
+        platform === 'win32'
+          ? decoded.replace(/\//g, '\\')
+          : decoded.startsWith('/')
+            ? decoded
+            : `/${decoded}`;
+      for (const binName of binNames) {
+        probePaths.push(path.join(appDir, binName));
+      }
+      if (platform === 'darwin') {
+        const contentsDir = path.dirname(appDir);
+        probePaths.push(path.join(contentsDir, 'MacOS', 'DeepSeek Harness'));
+      }
+    }
+  }
 
   if (platform === 'win32') {
     if (homeParent) probePaths.push(path.join(homeParent, 'DeepSeek Harness.exe'));

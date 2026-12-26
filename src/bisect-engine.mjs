@@ -33,6 +33,51 @@ export function extractErrorHints(errorLog = '') {
       add(m[1], reason);
     }
   }
+
+  // Real DSH host crash logs may include an earlier plugin log line right after
+  // `dsh desktop host exited with <code>:` and put `<culprit-plugin>: <message>` on
+  // the immediately following lines before the stack trace.
+  const hostExitMatch = /dsh desktop host exited with\s+(?!0\b)\d+\s*:([\s\S]{0,1200})/i.exec(
+    String(errorLog || ''),
+  );
+  if (hostExitMatch) {
+    const ignoredPrefixes = new Set([
+      'error',
+      'typeerror',
+      'referenceerror',
+      'syntaxerror',
+      'rangeerror',
+      'urierror',
+      'evalerror',
+      'aggregateerror',
+      'time',
+      'source',
+      'phase',
+      'app',
+      'platform',
+      'electron',
+      'node',
+      'locale',
+      'shell',
+      'hostrunid',
+      'file',
+      'http',
+      'https',
+      'at',
+    ]);
+    for (const line of hostExitMatch[1].split(/\r?\n/).slice(0, 8)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('at ') || trimmed.startsWith('---')) break;
+      const culpritLine = /^([@a-zA-Z0-9._/-]{2,})\s*:\s+(.+)$/.exec(trimmed);
+      if (culpritLine) {
+        const candidate = culpritLine[1];
+        if (!ignoredPrefixes.has(candidate.toLowerCase())) {
+          add(candidate, 'desktop_host_exit');
+        }
+      }
+    }
+  }
+
   return hints;
 }
 

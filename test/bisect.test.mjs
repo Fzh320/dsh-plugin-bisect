@@ -693,7 +693,7 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
   // 1. cordis.patch.yml uses root package specifier so DSH 0.2.2-rc.1 loads dsh.client / client.js
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.4.5');
+  assert.equal(pkgJson.version, '0.4.6');
   assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect'/);
   assert.doesNotMatch(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
@@ -2130,3 +2130,215 @@ test('v0.4.5 re-audit fixes: non-truncated report diagnostics, stale crash-log i
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('v0.4.5 real-crash fixes: multi-line host log hints, app.asar binary discovery, symlink/lock isolation resilience, UI exception diagnostics, and clean watch args', async () => {
+  // 1. Real @deepseek-ai/dsh-desktop crash log with preceding [llm-deepseek-api-key] stdout and demo-crash-plugin on next line
+  const realCrashLog = [
+    'time: 2026-12-26T14:11:14.395Z',
+    'source: host',
+    'phase: running',
+    'app: @deepseek-ai/dsh-desktop 0.2.2-rc.1',
+    '--- error ---',
+    'Error: dsh desktop host exited with 1: [llm-deepseek-api-key] model listing from https://api.deepseek.com/models loaded 2 model(s), skipped 0 row(s)',
+    'demo-crash-plugin: intentional crash for dsh-plugin-bisect demo',
+    '    at ChildProcess.<anonymous> (file:///E:/deepseek/resources/app.asar/lib/main.js:10039:64)',
+  ].join('\n');
+  const hints = extractErrorHints(realCrashLog);
+  assert.ok(hints.some((h) => h.packageName === 'demo-crash-plugin' && h.reason === 'desktop_host_exit'));
+
+  // 2. detectDshLaunchCandidates discovers binary from file:///.../resources/app.asar in logText & execPath
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v045-realcrash-'));
+  try {
+    const appDir = path.join(tmpRoot, 'deepseek-desktop');
+    const dshHome = path.join(tmpRoot, 'dsh-home');
+    const profileDir = path.join(dshHome, 'profiles', 'web');
+    const profilePluginsDir = path.join(tmpRoot, 'shared-plugins');
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.mkdirSync(profilePluginsDir, { recursive: true });
+
+    const binName =
+      process.platform === 'win32'
+        ? 'DeepSeek Harness.exe'
+        : process.platform === 'darwin'
+          ? 'DeepSeek Harness'
+          : 'deepseek-harness';
+    const fakeBin = path.join(appDir, binName);
+    fs.writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n', 'utf8');
+    fs.writeFileSync(path.join(profilePluginsDir, 'demo.js'), 'export default {};', 'utf8');
+
+    const logUriPrefix = appDir.startsWith('/') ? `file://${appDir}` : `file:///${appDir.replace(/\\/g, '/')}`;
+    const detected = detectDshLaunchCandidates({
+      platform: process.platform,
+      dshHome,
+      cwd: tmpRoot,
+      execPath: '/nonexistent/node',
+      logText: `at ChildProcess.<anonymous> (${logUriPrefix}/resources/app.asar/lib/main.js:10039:64)`,
+    });
+    assert.ok(
+      detected.some((c) => c.exists && path.resolve(c.cmd) === path.resolve(fakeBin)),
+      `Expected ${fakeBin} in detected candidates: ${JSON.stringify(detected)}`,
+    );
+
+    // 3. createIsolatedDshHome handles non-node_modules directory symlinks and broken symlinks inside profiles/web without throwing
+    fs.symlinkSync(profilePluginsDir, path.join(profileDir, 'custom-dir-link'), 'dir');
+    fs.symlinkSync(path.join(tmpRoot, 'missing-target'), path.join(profileDir, 'broken-profile-link'));
+    fs.writeFileSync(path.join(profileDir, 'lockfile'), 'locked', 'utf8');
+    fs.writeFileSync(path.join(profileDir, 'cordis.patch.yml.bak-1'), 'bak', 'utf8');
+
+    const isolated = createIsolatedDshHome({
+      sourceDshHome: dshHome,
+      profile: 'web',
+      yaml: '- insert:\n    - id: core-web\n      name: "@deepseek-ai/dsh-web-app"\n',
+    });
+    try {
+      assert.equal(
+        fs.existsSync(path.join(isolated.tempHome, 'profiles', 'web', 'custom-dir-link', 'demo.js')),
+        true,
+      );
+      assert.equal(
+        fs.existsSync(path.join(isolated.tempHome, 'profiles', 'web', 'broken-profile-link')),
+        false,
+      );
+      assert.equal(
+        fs.existsSync(path.join(isolated.tempHome, 'profiles', 'web', 'lockfile')),
+        false,
+      );
+    } finally {
+      isolated.cleanup();
+    }
+
+    // 4. Recovery UI catches onAutoBisect exceptions, avoids empty unresolved diagnostics, and redacts sensitive paths/keys
+    const errUi = await startRecoveryUiServer({
+      lang: 'zh',
+      openBrowser: false,
+      onAutoBisect: async () => {
+        throw new Error('EPERM copying C:\\Users\\alice\\AppData\\file with sk-secretkey123456');
+      },
+    });
+    try {
+      await fetch(`${errUi.url}api/auto-bisect`, {
+        method: 'POST',
+        headers: { 'X-Bisect-Token': errUi.token },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const st = await (
+        await fetch(`${errUi.url}api/state`, { headers: { 'X-Bisect-Token': errUi.token } })
+      ).json();
+      assert.equal(st.phase, 'unresolved');
+      assert.match(st.probeDiagnostics, /EPERM copying/);
+      assert.ok(!st.probeDiagnostics.includes('alice'));
+      assert.ok(!st.probeDiagnostics.includes('sk-secretkey123456'));
+    } finally {
+      await errUi.close();
+    }
+
+    // 5. plugin.mjs omits non-existent fallback 'dsh web' from --watch --launch-cmd args
+    const prevLaunchEnv = process.env.DSH_LAUNCH_CMD;
+    delete process.env.DSH_LAUNCH_CMD;
+    const prevCwd = process.cwd();
+    try {
+      const spawnCalls = [];
+      const actions = applyBisectPlugin(
+        { provide() {} },
+        {
+          dshHome,
+          profile: 'web',
+          platform: 'linux',
+          watchTargetPid: process.pid,
+          spawnFn: (cmd, args) => {
+            spawnCalls.push({ cmd, args });
+            return { pid: process.pid + 1000, unref() {}, on() {} };
+          },
+        },
+      );
+      actions.toggleGuard(true);
+      assert.equal(spawnCalls.length, 1);
+      assert.equal(spawnCalls[0].args.includes('--launch-cmd'), false);
+    } finally {
+      if (prevLaunchEnv !== undefined) process.env.DSH_LAUNCH_CMD = prevLaunchEnv;
+      process.chdir(prevCwd);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v0.4.5 window polish: full-bleed app layout, SVG/PNG/ICO window icon, and tmpdir watchdog CWD', async () => {
+  // 1. Recovery & Setup HTML have full-bleed layout (no outer ring, no duplicate inner titlebar) & embedded icons
+  const recHtml = renderRecoveryDialogHtml({
+    token: 'tok',
+    lang: 'zh',
+    initialState: { phase: 'prompt', errorExcerpt: 'crash log' },
+  });
+  assert.match(recHtml, /<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,/);
+  assert.match(recHtml, /<link rel="icon" type="image\/png" sizes="32x32" href="data:image\/png;base64,/);
+  assert.match(recHtml, /href="\/favicon\.ico"/);
+  assert.doesNotMatch(recHtml, /<div class="titlebar">/);
+  assert.match(recHtml, /min-height:\s*100vh/);
+
+  const setupHtml = renderSetupDialogHtml({
+    token: 'tok',
+    lang: 'zh',
+    initialState: { version: '0.4.5', launcher: { exists: false } },
+  });
+  assert.match(setupHtml, /<link rel="icon" type="image\/svg\+xml"/);
+  assert.match(setupHtml, /<link rel="icon" type="image\/png"/);
+  assert.doesNotMatch(setupHtml, /<div class="topbar">/);
+
+  // 2. Both servers serve valid /favicon.svg, /favicon.png, /favicon.ico and allow img-src 'self' data: in CSP
+  const recServer = await startRecoveryUiServer({ openBrowser: false, onAutoBisect: async () => ({}) });
+  try {
+    const pageRes = await fetch(recServer.url);
+    assert.match(pageRes.headers.get('content-security-policy') || '', /img-src 'self' data:/);
+
+    const svgRes = await fetch(`${recServer.url}favicon.svg`);
+    assert.equal(svgRes.status, 200);
+    assert.match(svgRes.headers.get('content-type') || '', /image\/svg\+xml/);
+    assert.match(await svgRes.text(), /<svg/);
+
+    const pngRes = await fetch(`${recServer.url}favicon.png`);
+    assert.equal(pngRes.status, 200);
+    const pngBuf = Buffer.from(await pngRes.arrayBuffer());
+    assert.deepEqual([...pngBuf.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+
+    const icoRes = await fetch(`${recServer.url}favicon.ico`);
+    assert.equal(icoRes.status, 200);
+    const icoBuf = Buffer.from(await icoRes.arrayBuffer());
+    assert.deepEqual([...icoBuf.subarray(0, 4)], [0x00, 0x00, 0x01, 0x00]);
+  } finally {
+    await recServer.close();
+  }
+
+  // 3. Compact default --app window size + watchdog spawns in os.tmpdir() (never locks DSH install dir)
+  const spec = buildAppWindowSpec('http://127.0.0.1:41234/', {
+    platform: 'win32',
+    env: { 'ProgramFiles(x86)': 'C:\\Program Files (x86)' },
+    existsSync: (p) => p.includes('msedge.exe'),
+  });
+  assert.ok(spec?.args.includes('--window-size=580,500'));
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v045-polish-'));
+  try {
+    const dshHome = path.join(tmpRoot, 'dsh');
+    fs.mkdirSync(path.join(dshHome, 'profiles', 'web'), { recursive: true });
+    setGuardEnabled(dshHome, true, { profile: 'web' });
+    let capturedOpts = null;
+    spawnWatchdogSidecar({
+      dshHome,
+      profile: 'web',
+      targetPid: process.pid,
+      spawnFn: (_cmd, _args, opts) => {
+        capturedOpts = opts;
+        return { pid: process.pid + 2000, unref() {}, on() {} };
+      },
+    });
+    assert.equal(capturedOpts.cwd, os.tmpdir());
+    assert.equal(capturedOpts.detached, true);
+    assert.equal(capturedOpts.stdio, 'ignore');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+

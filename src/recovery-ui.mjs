@@ -4,6 +4,148 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import zlib from 'node:zlib';
+
+export const APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#0f172a"/><path d="M16 5.5L24.5 9.2V15.8C24.5 21 20.9 25.4 16 26.8C11.1 25.4 7.5 21 7.5 15.8V9.2L16 5.5Z" fill="#2563eb"/><path d="M12.2 16.2L14.8 18.8L20.1 13.4" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c ^= buf[i];
+    for (let b = 0; b < 8; b += 1) {
+      c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+function pointToSegDist(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return Math.hypot(px - x1, py - y1);
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+function isInsideShield(x, y) {
+  if (y < 5.5 || y > 26.8 || x < 7.5 || x > 24.5) return false;
+  const dx = Math.abs(x - 16);
+  if (y < 9.2) {
+    const maxDx = ((y - 5.5) / 3.7) * 8.5;
+    return dx <= maxDx;
+  }
+  if (y <= 15.8) return dx <= 8.5;
+  const normY = (y - 15.8) / 11.0;
+  const maxDx = 8.5 * Math.sqrt(Math.max(0, 1 - normY * normY));
+  return dx <= maxDx;
+}
+
+function buildAppIconPngBuffer() {
+  const size = 32;
+  const raw = Buffer.alloc(size * (1 + size * 4));
+  for (let y = 0; y < size; y += 1) {
+    const rowOff = y * (1 + size * 4);
+    raw[rowOff] = 0;
+    for (let x = 0; x < size; x += 1) {
+      const px = x + 0.5;
+      const py = y + 0.5;
+      // Rounded outer badge (r = 8)
+      const cx = Math.max(8, Math.min(24, px));
+      const cy = Math.max(8, Math.min(24, py));
+      const cornerDist = Math.hypot(px - cx, py - cy);
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      if (cornerDist <= 8.2) {
+        a = cornerDist <= 7.4 ? 255 : Math.round(Math.max(0, Math.min(1, (8.2 - cornerDist) / 0.8)) * 255);
+        r = 15;
+        g = 23;
+        b = 42;
+        if (isInsideShield(px, py)) {
+          r = 37;
+          g = 99;
+          b = 235;
+        }
+        const checkDist = Math.min(
+          pointToSegDist(px, py, 12.2, 16.2, 14.8, 18.8),
+          pointToSegDist(px, py, 14.8, 18.8, 20.1, 13.4),
+        );
+        if (checkDist <= 1.55) {
+          const blend = checkDist <= 0.9 ? 1 : Math.max(0, Math.min(1, (1.55 - checkDist) / 0.65));
+          r = Math.round(r + (255 - r) * blend);
+          g = Math.round(g + (255 - g) * blend);
+          b = Math.round(b + (255 - b) * blend);
+        }
+      }
+      const p = rowOff + 1 + x * 4;
+      raw[p] = r;
+      raw[p + 1] = g;
+      raw[p + 2] = b;
+      raw[p + 3] = a;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const idat = zlib.deflateSync(raw);
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', idat),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+const APP_ICON_PNG = buildAppIconPngBuffer();
+const APP_ICON_ICO = (() => {
+  const header = Buffer.from([0, 0, 1, 0, 1, 0]);
+  const entry = Buffer.alloc(16);
+  entry[0] = 32;
+  entry[1] = 32;
+  entry[4] = 1;
+  entry[6] = 32;
+  entry.writeUInt32LE(APP_ICON_PNG.length, 8);
+  entry.writeUInt32LE(22, 12);
+  return Buffer.concat([header, entry, APP_ICON_PNG]);
+})();
+
+export const APP_ICON_LINK_TAGS =
+  `<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,${encodeURIComponent(APP_ICON_SVG)}" />\n` +
+  `  <link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,${APP_ICON_PNG.toString('base64')}" />\n` +
+  `  <link rel="shortcut icon" href="/favicon.ico" />`;
+
+export function handleAppIconRequest(req, res, reqPath) {
+  if (req.method !== 'GET') return false;
+  if (reqPath === '/favicon.svg') {
+    res.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(APP_ICON_SVG);
+    return true;
+  }
+  if (reqPath === '/favicon.png') {
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
+    res.end(APP_ICON_PNG);
+    return true;
+  }
+  if (reqPath === '/favicon.ico') {
+    res.writeHead(200, { 'Content-Type': 'image/x-icon', 'Cache-Control': 'no-store' });
+    res.end(APP_ICON_ICO);
+    return true;
+  }
+  return false;
+}
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -29,8 +171,8 @@ export function buildAppWindowSpec(
     existsSync = fs.existsSync,
     env = process.env,
     tempDir = os.tmpdir(),
-    width = 620,
-    height = 720,
+    width = 580,
+    height = 500,
   } = {},
 ) {
   const safeUrl = String(url || '');
@@ -138,6 +280,8 @@ export function openLocalUrl(
     spawnFn = spawn,
     platform = process.platform,
     appWindowSpec,
+    windowWidth,
+    windowHeight,
   } = {},
 ) {
   try {
@@ -147,7 +291,14 @@ export function openLocalUrl(
     }
 
     if (preferAppWindow) {
-      const appSpec = appWindowSpec !== undefined ? appWindowSpec : buildAppWindowSpec(safeUrl, { platform });
+      const appSpec =
+        appWindowSpec !== undefined
+          ? appWindowSpec
+          : buildAppWindowSpec(safeUrl, {
+              platform,
+              ...(Number.isInteger(windowWidth) && windowWidth > 0 ? { width: windowWidth } : {}),
+              ...(Number.isInteger(windowHeight) && windowHeight > 0 ? { height: windowHeight } : {}),
+            });
       if (appSpec) {
         try {
           let fellBack = false;
@@ -198,6 +349,7 @@ export function renderRecoveryDialogHtml({
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  ${APP_ICON_LINK_TAGS}
   <title>${escapeHtml(title)}</title>
   <style>
     :root {
@@ -264,85 +416,31 @@ export function renderRecoveryDialogHtml({
       }
     }
     * { box-sizing: border-box; }
-    body {
+    html, body {
       margin: 0;
+      padding: 0;
       min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 24px;
-      background: var(--canvas);
+      background: var(--surface);
       color: var(--ink);
       font-family: var(--sans);
       -webkit-font-smoothing: antialiased;
     }
     .dialog {
       width: 100%;
-      max-width: 580px;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
       background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      box-shadow: var(--shadow);
-      overflow: hidden;
     }
-    .titlebar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      height: 44px;
-      padding: 0 12px 0 18px;
-      background: var(--surface);
-      border-bottom: 1px solid var(--divider);
-      font-size: 13px;
-      user-select: none;
-    }
-    .title-left {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      min-width: 0;
-    }
-    .title-text {
-      color: var(--ink);
-      font-weight: 600;
-      letter-spacing: -0.01em;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .title-right {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-shrink: 0;
-    }
-    .meta-tag {
+    .kicker {
       font-family: var(--mono);
-      font-size: 11.5px;
+      font-size: 11px;
       color: var(--ink-muted);
-    }
-    .win-close {
-      appearance: none;
-      border: none;
-      background: transparent;
-      width: 28px;
-      height: 28px;
-      border-radius: 6px;
-      font-size: 13px;
-      line-height: 1;
-      color: var(--ink-muted);
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      transition: background-color 0.12s ease, color 0.12s ease;
-    }
-    .win-close:hover {
-      background: var(--hover);
-      color: var(--ink);
+      margin-bottom: 4px;
     }
     .body {
-      padding: 22px 24px 20px;
+      flex: 1;
+      padding: 20px 24px 18px;
       background: var(--surface);
     }
     .content-row {
@@ -590,12 +688,13 @@ export function renderRecoveryDialogHtml({
       font-size: 12.5px;
     }
     .footer-bar {
+      margin-top: auto;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 13px 20px;
+      padding: 12px 24px;
       background: var(--subtle);
       border-top: 1px solid var(--divider);
     }
@@ -1091,20 +1190,13 @@ export function renderRecoveryDialogHtml({
 
       const hasFooter = Boolean(footerLeft || footerRight);
       el.innerHTML =
-        '<div class="titlebar">' +
-          '<div class="title-left">' +
-            iconSmallStatus(iconKind) +
-            '<span class="title-text">' + esc(t.winTitle) + '</span>' +
-          '</div>' +
-          '<div class="title-right">' +
-            '<span class="meta-tag">' + esc(t.metaTag) + '</span>' +
-            (phase !== 'running' && phase !== 'cancelled' ? '<button class="win-close" id="btnCloseTop" aria-label="Close">✕</button>' : '') +
-          '</div>' +
-        '</div>' +
         '<section class="body">' +
           '<div class="content-row">' +
             iconLargeStatus(iconKind) +
-            '<div class="content-main">' + bodyHtml + '</div>' +
+            '<div class="content-main">' +
+              '<div class="kicker">' + esc(t.metaTag) + '</div>' +
+              bodyHtml +
+            '</div>' +
           '</div>' +
         '</section>' +
         (hasFooter
@@ -1179,7 +1271,6 @@ export function renderRecoveryDialogHtml({
       bind('btnRestore', () => post('/api/restore'));
       bind('btnRelaunch', () => post('/api/relaunch'));
       bind('btnClose', () => post('/api/close'));
-      bind('btnCloseTop', () => post('/api/close'));
       bind('btnCopy', async () => {
         try {
           await navigator.clipboard.writeText(buildClipboardReport());
@@ -1269,6 +1360,10 @@ export async function startRecoveryUiServer({
       res.end(JSON.stringify(data));
     };
 
+    if (handleAppIconRequest(req, res, reqPath)) {
+      return;
+    }
+
     if (req.method === 'GET' && reqPath === '/') {
       const html = renderRecoveryDialogHtml({
         token,
@@ -1280,7 +1375,8 @@ export async function startRecoveryUiServer({
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
+        'Content-Security-Policy':
+          "default-src 'none'; img-src 'self' data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
       });
       res.end(html);
       return;
@@ -1371,8 +1467,14 @@ export async function startRecoveryUiServer({
             state.report = outcome?.report || '';
           }
         })
-        .catch(() => {
+        .catch((err) => {
+          const msg = String(err?.stack || err?.message || err || 'auto_bisect_failed')
+            .replace(/[A-Za-z]:\\Users\\[^\\\s'"]+/g, '<HOME>')
+            .replace(/\/Users\/[^/\s'"]+/g, '<HOME>')
+            .replace(/\/home\/[^/\s'"]+/g, '<HOME>')
+            .replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, '<REDACTED_KEY>');
           state.phase = 'unresolved';
+          state.probeDiagnostics = msg.slice(0, 1200);
         });
       return;
     }
