@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import zlib from 'node:zlib';
+import { resolveUserLanguage } from './watchdog.mjs';
 
 export const APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#0f172a"/><path d="M16 5.5L24.5 9.2V15.8C24.5 21 20.9 25.4 16 26.8C11.1 25.4 7.5 21 7.5 15.8V9.2L16 5.5Z" fill="#2563eb"/><path d="M12.2 16.2L14.8 18.8L20.1 13.4" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
@@ -171,8 +172,8 @@ export function buildAppWindowSpec(
     existsSync = fs.existsSync,
     env = process.env,
     tempDir = os.tmpdir(),
-    width = 580,
-    height = 500,
+    width = 520,
+    height = 390,
   } = {},
 ) {
   const safeUrl = String(url || '');
@@ -341,7 +342,7 @@ export function renderRecoveryDialogHtml({
   previewMode = false,
 } = {}) {
   const isEn = lang === 'en';
-  const title = isEn ? 'DeepSeek Harness · Crash Recovery' : 'DeepSeek Harness · 自动防崩恢复';
+  const title = isEn ? 'DeepSeek Harness · Crash Recovery' : 'DeepSeek Harness · 故障恢复';
   const bootstrap = safeJsonForScript({ token, lang, previewMode, initialState });
 
   return `<!doctype html>
@@ -349,6 +350,9 @@ export function renderRecoveryDialogHtml({
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0f172a" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#ffffff" />
   ${APP_ICON_LINK_TAGS}
   <title>${escapeHtml(title)}</title>
   <style>
@@ -440,13 +444,13 @@ export function renderRecoveryDialogHtml({
     }
     .body {
       flex: 1;
-      padding: 20px 24px 18px;
+      padding: 16px 20px 14px;
       background: var(--surface);
     }
     .content-row {
       display: flex;
       align-items: flex-start;
-      gap: 14px;
+      gap: 12px;
     }
     .status-icon {
       flex-shrink: 0;
@@ -458,45 +462,45 @@ export function renderRecoveryDialogHtml({
     }
     h1 {
       margin: 0;
-      font-size: 18px;
+      font-size: 16.5px;
       font-weight: 600;
       letter-spacing: -0.015em;
       line-height: 1.35;
       color: var(--ink);
     }
     .subhint {
-      margin: 6px 0 0;
-      font-size: 13.5px;
-      line-height: 1.6;
+      margin: 5px 0 0;
+      font-size: 13px;
+      line-height: 1.5;
       color: var(--ink-secondary);
     }
     .error-block {
-      margin: 14px 0 0;
-      padding: 12px 14px;
+      margin: 10px 0 0;
+      padding: 10px 12px;
       border: 1px solid var(--border);
       border-radius: 8px;
       background: var(--subtle);
       font-family: var(--mono);
-      font-size: 12px;
-      line-height: 1.6;
+      font-size: 11.5px;
+      line-height: 1.5;
       color: var(--ink-code);
       white-space: pre-wrap;
       word-break: break-word;
-      max-height: 148px;
+      max-height: 112px;
       overflow: auto;
     }
     .diag-section {
-      margin-top: 14px;
+      margin-top: 10px;
     }
     .diag-label {
       font-size: 12px;
       font-weight: 600;
       color: var(--ink-secondary);
-      margin-bottom: 6px;
+      margin-bottom: 4px;
     }
     .diag-block {
       margin-top: 0;
-      max-height: 168px;
+      max-height: 118px;
     }
     .notice {
       margin-top: 12px;
@@ -544,18 +548,18 @@ export function renderRecoveryDialogHtml({
     .ok-text { color: var(--emerald); font-weight: 600; }
     .err-text { color: var(--crimson); font-weight: 600; }
     .diffbox {
-      margin: 14px 0 0;
-      padding: 11px 14px;
+      margin: 10px 0 0;
+      padding: 9px 12px;
       border: 1px solid var(--border);
       border-radius: 8px;
       background: var(--subtle);
       font-family: var(--mono);
-      font-size: 12px;
-      line-height: 1.55;
+      font-size: 11.5px;
+      line-height: 1.5;
       color: var(--ink-code);
       white-space: pre-wrap;
       word-break: break-word;
-      max-height: 156px;
+      max-height: 96px;
       overflow: auto;
     }
     .diff-line-add {
@@ -563,21 +567,21 @@ export function renderRecoveryDialogHtml({
       color: var(--crimson);
       font-weight: 600;
       display: block;
-      margin: 0 -14px;
-      padding: 0 14px;
+      margin: 0 -12px;
+      padding: 0 12px;
     }
     .filter-bar {
-      margin-top: 14px;
+      margin-top: 10px;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
     }
     .filter-input {
       flex: 1;
-      min-width: 150px;
-      height: 30px;
-      padding: 0 10px;
+      min-width: 140px;
+      height: 28px;
+      padding: 0 9px;
       border: 1px solid var(--border);
       border-radius: 7px;
       background: var(--subtle);
@@ -595,10 +599,10 @@ export function renderRecoveryDialogHtml({
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--ink-secondary);
-      height: 30px;
-      padding: 0 9px;
+      height: 28px;
+      padding: 0 8px;
       border-radius: 7px;
-      font-size: 12px;
+      font-size: 11.5px;
       cursor: pointer;
       white-space: nowrap;
     }
@@ -613,7 +617,7 @@ export function renderRecoveryDialogHtml({
       border: 1px solid var(--border);
       border-radius: 8px;
       background: var(--surface);
-      max-height: 210px;
+      max-height: 140px;
       overflow-y: auto;
     }
     .plugin-empty {
@@ -694,7 +698,7 @@ export function renderRecoveryDialogHtml({
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 12px 24px;
+      padding: 10px 20px;
       background: var(--subtle);
       border-top: 1px solid var(--divider);
     }
@@ -759,95 +763,93 @@ export function renderRecoveryDialogHtml({
     let state = BOOT.initialState || {};
     const lang = BOOT.lang === 'en' ? 'en' : 'zh';
     const zh = {
-      winTitle: 'DeepSeek Harness · 自动防崩恢复',
-      metaTag: BOOT.previewMode ? '127.0.0.1 · 预览' : '127.0.0.1 · 本地守护',
+      winTitle: 'DeepSeek Harness · 故障恢复',
       promptTitle: '应用无法启动或已意外停止',
-      promptHint: '并行看门狗已拦截本次崩溃，原配置尚未修改。自动二分支持单/多问题插件排查；点击「应用勾选」时才会先创建备份再写入。',
-      bakTitle: '已自动定位官方备份：',
-      btnExit: '退出',
+      promptHint: '原配置尚未修改。点击下方按钮自动排查有问题的插件，或直接从备份恢复。',
+      bakTitle: '已自动定位备份：',
+      btnExit: '关闭',
       btnRelaunch: '重启 DSH',
-      btnAuto: '全自动二分并定位问题插件',
+      btnAuto: '自动排查问题插件',
       btnRestore: '从备份恢复',
-      btnReport: '复制诊断报告',
-      btnCopied: '已复制报告',
-      runningTitle: '正在隔离目录中排查问题插件…',
-      runningHint: '全自动检查退出码、超时、致命日志与健康探针（支持多插件联合排查），请稍候。',
-      doneTitle: '已定位并仅禁用问题插件',
-      doneSelectTitle: '已定位问题插件，打勾选择要运行的插件',
-      doneMultiTitle: (n) => '已定位 ' + n + ' 个问题插件，请打勾确认',
-      manualSelectTitle: '未能自动定性，请手动勾选排查',
-      manualSelectHint: '原配置未改动。打勾表示「正在运行」，取消打勾表示「已禁用」，确认后点击「应用勾选」生效。',
+      btnReport: '复制报告',
+      btnCopied: '已复制',
+      runningTitle: '正在排查问题插件…',
+      runningHint: '正在测试各插件的启动状态，请稍候。',
+      doneTitle: '已找到并禁用问题插件',
+      doneSelectTitle: '已定位问题插件，请确认保留列表',
+      doneMultiTitle: (n) => '已定位 ' + n + ' 个问题插件，请确认',
+      manualSelectTitle: '未能自动定位，请手动勾选插件',
+      manualSelectHint: '勾选表示保持启用，取消勾选表示禁用。点击「应用并关闭」后生效。',
       baselineFailedTitle: '禁用全部第三方插件后仍无法启动',
-      baselineFailedHint: '这通常说明探针环境或主程序本身异常（而非第三方插件）。未改动原配置，请查看下方探针诊断摘要或恢复备份。',
-      partialTitle: '仅定位到部分嫌疑，启动验证仍未通过',
-      partialHint: '已对嫌疑项做过最终启动验证但仍未恢复，未改动你的原配置。请查看下方诊断信息继续排查或恢复备份。',
+      baselineFailedHint: '这通常说明问题出在主程序或运行环境，原配置尚未改动，可恢复备份或复制报告。',
+      partialTitle: '仅定位到部分嫌疑，仍无法正常启动',
+      partialHint: '原配置尚未改动，可继续调整勾选、恢复备份或复制报告。',
       diagTitle: '探针诊断摘要',
-      doneHint: '已创建时间戳备份，其余健康插件与偏好设置均原样保留。',
-      doneSelectHint: '取消打勾即禁用该插件，打勾表示保持运行。确认后点击「应用勾选」即会先备份再保存。',
-      statusRunning: '正在运行',
+      doneHint: '其余插件和个人设置已原样保留。',
+      doneSelectHint: '取消勾选即禁用对应插件；确认无误后点击应用或重启即可。',
+      statusRunning: '启用',
       statusDisabled: '已禁用',
-      statusCore: '核心保护',
-      btnApply: '应用勾选',
-      appliedNotice: '已按勾选备份并保存配置，其余插件与偏好设置已保留。',
-      filterPlaceholder: '过滤插件 ID 或包名…',
+      statusCore: '核心',
+      btnApply: '应用并关闭',
+      appliedNotice: '已备份原配置并保存更改。',
+      filterPlaceholder: '搜索插件名称或 ID…',
       filterDisabledOnly: '仅看已禁用',
-      filterResetDefault: '恢复推荐勾选',
+      filterResetDefault: '恢复推荐',
       filterEmpty: '没有匹配的插件',
-      mCulprit: '定位插件',
-      mPreserved: '保持运行',
+      mCulprit: '问题插件',
+      mPreserved: '保持启用',
       mSteps: '排查步数',
-      restoredTitle: '已从最近备份恢复配置文件',
-      restoredHint: 'cordis.patch.yml 已还原为最近一份 .bak 备份。',
-      unresolvedTitle: '自动检测未能隔离问题插件',
-      unresolvedHint: '原配置未被修改，可从最近备份恢复或复制诊断报告。',
-      cancelledTitle: '已退出，未做任何修改',
+      restoredTitle: '已恢复最近备份',
+      restoredHint: '已还原至最近一份有效配置备份。',
+      unresolvedTitle: '未能自动隔离问题插件',
+      unresolvedHint: '原配置未修改，可尝试从备份恢复或复制诊断报告。',
+      cancelledTitle: '已退出，未做修改',
       cancelledHint: '你可以关闭此窗口。',
       exitOk: '通过',
       exitFail: '异常',
     };
     const en = {
       winTitle: 'DeepSeek Harness · Crash Recovery',
-      metaTag: BOOT.previewMode ? '127.0.0.1 · preview' : '127.0.0.1 · local guard',
-      promptTitle: 'Application failed to start or stopped unexpectedly',
-      promptHint: 'The parallel watchdog intercepted the crash before changing your profile. Auto-bisect supports single and multiple faulty plugins; a backup is created when you click Apply selection.',
-      bakTitle: 'Rescue backup detected: ',
-      btnExit: 'Exit',
+      promptTitle: 'App failed to start or stopped unexpectedly',
+      promptHint: 'Your settings have not been changed. Check for faulty plugins automatically, or restore a backup.',
+      bakTitle: 'Backup found: ',
+      btnExit: 'Close',
       btnRelaunch: 'Restart DSH',
-      btnAuto: 'Auto-bisect & isolate faulty plugin(s)',
-      btnRestore: 'Restore backup',
-      btnReport: 'Copy diagnostic report',
-      btnCopied: 'Report copied',
-      runningTitle: 'Isolating faulty plugin(s) in temporary directory…',
-      runningHint: 'Checking exit code, timeout, fatal logs, and health probe automatically (multi-culprit aware).',
-      doneTitle: 'Isolated faulty plugin(s)',
-      doneSelectTitle: 'Located faulty plugin — check plugins to keep running',
-      doneMultiTitle: (n) => 'Located ' + n + ' faulty plugins — review checkboxes',
-      manualSelectTitle: 'Could not auto-isolate — review checkboxes manually',
-      manualSelectHint: 'Profile left untouched. Checked = Running, Unchecked = Disabled. Click Apply selection when ready.',
+      btnAuto: 'Find Faulty Plugin',
+      btnRestore: 'Restore Backup',
+      btnReport: 'Copy Report',
+      btnCopied: 'Copied',
+      runningTitle: 'Checking plugins…',
+      runningHint: 'Testing plugins safely in the background, please wait.',
+      doneTitle: 'Faulty plugin disabled',
+      doneSelectTitle: 'Faulty plugin found — review plugins',
+      doneMultiTitle: (n) => 'Found ' + n + ' faulty plugins — review list',
+      manualSelectTitle: 'Choose plugins manually',
+      manualSelectHint: 'Checked = Enabled, Unchecked = Disabled. Click Save & Close to apply.',
       baselineFailedTitle: 'Still fails with all third-party plugins disabled',
-      baselineFailedHint: 'This usually indicates a probe environment or host-level failure rather than a third-party plugin. Original profile is untouched; check diagnostics below or restore backup.',
-      partialTitle: 'Partial culprits found — startup check still fails',
-      partialHint: 'Final startup verification did not pass with these culprits disabled. Original profile was left untouched; review diagnostics below or restore backup.',
-      diagTitle: 'Probe diagnostics',
-      doneHint: 'A timestamped backup was saved and all healthy plugins and settings remain intact.',
-      doneSelectHint: 'Checked = Running, Unchecked = Disabled. Click Apply selection to back up and save.',
-      statusRunning: 'Running',
+      baselineFailedHint: 'This points to an app or environment issue. Your config was left unchanged.',
+      partialTitle: 'Partial suspects found — startup still fails',
+      partialHint: 'Your config is unchanged. Adjust checkboxes, restore backup, or copy report.',
+      diagTitle: 'Diagnostics',
+      doneHint: 'Healthy plugins and personal settings were kept intact.',
+      doneSelectHint: 'Uncheck to disable a plugin, then apply or restart.',
+      statusRunning: 'Enabled',
       statusDisabled: 'Disabled',
-      statusCore: 'Protected',
-      btnApply: 'Apply selection',
-      appliedNotice: 'Backed up and saved selection to cordis.patch.yml.',
-      filterPlaceholder: 'Filter plugin ID or package…',
+      statusCore: 'Core',
+      btnApply: 'Save & Close',
+      appliedNotice: 'Backup saved and changes applied.',
+      filterPlaceholder: 'Search plugin…',
       filterDisabledOnly: 'Disabled only',
-      filterResetDefault: 'Reset recommended',
+      filterResetDefault: 'Recommended',
       filterEmpty: 'No matching plugins',
-      mCulprit: 'Culprit(s)',
-      mPreserved: 'Running',
-      mSteps: 'Steps',
-      restoredTitle: 'Profile restored from latest backup',
-      restoredHint: 'cordis.patch.yml was reverted to the latest backup file.',
-      unresolvedTitle: 'Could not isolate faulty plugin automatically',
-      unresolvedHint: 'Original profile left untouched. Restore a backup or copy diagnostic report.',
-      cancelledTitle: 'Exited with no changes',
+      mCulprit: 'Faulty',
+      mPreserved: 'Enabled',
+      mSteps: 'Checks',
+      restoredTitle: 'Backup restored',
+      restoredHint: 'Reverted to the latest backup file.',
+      unresolvedTitle: 'Could not isolate faulty plugin',
+      unresolvedHint: 'No changes were made. Restore a backup or copy the report.',
+      cancelledTitle: 'Exited without changes',
       cancelledHint: 'You can close this window.',
       exitOk: 'OK',
       exitFail: 'FAIL',
@@ -1194,7 +1196,6 @@ export function renderRecoveryDialogHtml({
           '<div class="content-row">' +
             iconLargeStatus(iconKind) +
             '<div class="content-main">' +
-              '<div class="kicker">' + esc(t.metaTag) + '</div>' +
               bodyHtml +
             '</div>' +
           '</div>' +
@@ -1205,6 +1206,12 @@ export function renderRecoveryDialogHtml({
               '<div class="footer-group">' + footerRight + '</div>' +
             '</footer>'
           : '');
+
+      function tryCloseWindow() {
+        try { window.open('', '_self'); } catch {}
+        try { window.close(); } catch {}
+        setTimeout(() => { try { window.close(); } catch {} }, 80);
+      }
 
       const bind = (id, fn) => { const b = document.getElementById(id); if (b) b.onclick = fn; };
       const bindCheckboxes = () => {
@@ -1242,7 +1249,9 @@ export function renderRecoveryDialogHtml({
         const culpritSet = new Set(culpritList);
         const base = draftPlugins || state.plugins || [];
         draftPlugins = base.map((p) =>
-          p.protected ? { ...p, disabled: false } : { ...p, disabled: culpritSet.has(p.id) }
+          p.protected
+            ? { ...p, disabled: false }
+            : { ...p, disabled: Boolean(p.originallyDisabled || culpritSet.has(p.id)) }
         );
         state.selectionSaved = false;
         filterQuery = '';
@@ -1263,14 +1272,40 @@ export function renderRecoveryDialogHtml({
         const disabledIds = list.filter((p) => !p.protected && p.disabled).map((p) => p.id);
         const enabledIds = list.filter((p) => p.protected || !p.disabled).map((p) => p.id);
         await post('/api/apply-selection', { disabledIds, enabledIds });
+        if (state.selectionSaved && !state.applyError) {
+          await post('/api/close');
+          tryCloseWindow();
+          return;
+        }
         if (Array.isArray(state.plugins) && state.plugins.length > 0) {
           draftPlugins = state.plugins.map((p) => ({ ...p }));
           render();
         }
       });
-      bind('btnRestore', () => post('/api/restore'));
-      bind('btnRelaunch', () => post('/api/relaunch'));
-      bind('btnClose', () => post('/api/close'));
+      bind('btnRestore', async () => {
+        await post('/api/restore');
+        if (state.phase === 'restored') {
+          await post('/api/close');
+          tryCloseWindow();
+        }
+      });
+      bind('btnRelaunch', async () => {
+        const list = draftPlugins || state.plugins || [];
+        if (list.length > 0 && !state.selectionSaved) {
+          const disabledIds = list.filter((p) => !p.protected && p.disabled).map((p) => p.id);
+          const enabledIds = list.filter((p) => p.protected || !p.disabled).map((p) => p.id);
+          await post('/api/apply-selection', { disabledIds, enabledIds });
+          if (state.applyError || !state.selectionSaved) {
+            return;
+          }
+        }
+        await post('/api/relaunch');
+        tryCloseWindow();
+      });
+      bind('btnClose', async () => {
+        await post('/api/close');
+        tryCloseWindow();
+      });
       bind('btnCopy', async () => {
         try {
           await navigator.clipboard.writeText(buildClipboardReport());
@@ -1292,7 +1327,8 @@ export function renderRecoveryDialogHtml({
  * Resolves with `{ url, token, close(), waitForAction() }`.
  */
 export async function startRecoveryUiServer({
-  lang = 'zh',
+  lang = 'auto',
+  dshHome = '',
   sourceLabel = 'cordis.patch.yml',
   usedBackup = false,
   errorExcerpt = '',
@@ -1365,9 +1401,18 @@ export async function startRecoveryUiServer({
     }
 
     if (req.method === 'GET' && reqPath === '/') {
+      const pageLang =
+        lang === 'zh' || lang === 'en'
+          ? lang
+          : resolveUserLanguage({
+              explicitLang: lang,
+              dshHome,
+              logText: state.errorExcerpt,
+              acceptLanguage: req.headers['accept-language'] || '',
+            });
       const html = renderRecoveryDialogHtml({
         token,
-        lang,
+        lang: pageLang,
         initialState: state,
         previewMode,
       });

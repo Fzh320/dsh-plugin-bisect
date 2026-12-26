@@ -15,6 +15,7 @@ import {
   buildAppWindowSpec,
   buildGuardLauncherSpec,
   buildIssueReport,
+  buildUiPluginList,
   createBisectSession,
   createGuardLauncher,
   detectDshLaunchCandidates,
@@ -24,6 +25,7 @@ import {
   inspectProbeResult,
   maxStepsFor,
   mergeProfilePlugins,
+  normalizeLangPreference,
   normalizeSpawnInvocation,
   openLocalUrl,
   parseCordisPatch,
@@ -34,6 +36,7 @@ import {
   removeGuardLauncher,
   renderRecoveryDialogHtml,
   renderSetupDialogHtml,
+  resolveUserLanguage,
   runAutoProbeProcess,
   runPreflight,
   runWatchdogLoop,
@@ -41,6 +44,7 @@ import {
   setGuardEnabled,
   spawnWatchdogSidecar,
   startRecoveryUiServer,
+  startSetupUiServer,
   summarizePatchDiff,
   undoStep,
   writeGuardConfig,
@@ -693,7 +697,7 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
   // 1. cordis.patch.yml uses root package specifier so DSH 0.2.2-rc.1 loads dsh.client / client.js
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.4.6');
+  assert.equal(pkgJson.version, '0.4.7');
   assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect'/);
   assert.doesNotMatch(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
@@ -2280,7 +2284,7 @@ test('v0.4.5 window polish: full-bleed app layout, SVG/PNG/ICO window icon, and 
   const setupHtml = renderSetupDialogHtml({
     token: 'tok',
     lang: 'zh',
-    initialState: { version: '0.4.5', launcher: { exists: false } },
+    initialState: { version: '0.4.7', launcher: { exists: false } },
   });
   assert.match(setupHtml, /<link rel="icon" type="image\/svg\+xml"/);
   assert.match(setupHtml, /<link rel="icon" type="image\/png"/);
@@ -2310,13 +2314,13 @@ test('v0.4.5 window polish: full-bleed app layout, SVG/PNG/ICO window icon, and 
     await recServer.close();
   }
 
-  // 3. Compact default --app window size + watchdog spawns in os.tmpdir() (never locks DSH install dir)
+  // 3. Compact default 4:3 --app window size + watchdog spawns in os.tmpdir() (never locks DSH install dir)
   const spec = buildAppWindowSpec('http://127.0.0.1:41234/', {
     platform: 'win32',
     env: { 'ProgramFiles(x86)': 'C:\\Program Files (x86)' },
     existsSync: (p) => p.includes('msedge.exe'),
   });
-  assert.ok(spec?.args.includes('--window-size=580,500'));
+  assert.ok(spec?.args.includes('--window-size=520,390'));
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v045-polish-'));
   try {
@@ -2340,5 +2344,212 @@ test('v0.4.5 window polish: full-bleed app layout, SVG/PNG/ICO window icon, and 
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('v0.4.7 fixes: pre-disabled plugin preservation, theme-color 4:3 chrome, auto-close, auto-language detection, setup switcher, and client English mode', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v047-fixes-'));
+  try {
+    // 1. Pre-disabled plugin (e.g. alternate tool executor) stays disabled in UI checklist and after apply-selection
+    const yamlWithPreDisabled = [
+      '- insert:',
+      '    - id: core-web',
+      "      name: '@deepseek-ai/dsh-web-app'",
+      '    - id: tool-executor-alt',
+      "      name: '@deepseek-ai/dsh-tool-executor-alt'",
+      '      disabled: true',
+      '    - id: demo-crash-plugin',
+      "      name: 'demo-crash-plugin'",
+      '    - id: healthy-plugin',
+      "      name: 'dsh-healthy'",
+      '- id: override-disabled',
+      '  disabled: false',
+      '- id: override-disabled',
+      '  disabled: true',
+    ].join('\n');
+    const uiPlugins = buildUiPluginList(yamlWithPreDisabled, [], new Set(['demo-crash-plugin']));
+    const mapById = Object.fromEntries(uiPlugins.map((p) => [p.id, p]));
+    assert.equal(mapById['tool-executor-alt'].disabled, true);
+    assert.equal(mapById['tool-executor-alt'].originallyDisabled, true);
+    assert.equal(mapById['override-disabled'].disabled, true);
+    assert.equal(mapById['demo-crash-plugin'].disabled, true);
+    assert.equal(mapById['demo-crash-plugin'].originallyDisabled, false);
+    assert.equal(mapById['healthy-plugin'].disabled, false);
+
+    // End-to-end check inside startRecoveryUiServer: applying checklist keeps tool-executor-alt disabled and auto-save on relaunch
+    const dshHome = path.join(tmpRoot, 'dsh');
+    const profileDir = path.join(dshHome, 'profiles', 'desktop');
+    fs.mkdirSync(profileDir, { recursive: true });
+    const patchPath = path.join(profileDir, 'cordis.patch.yml');
+    fs.writeFileSync(patchPath, yamlWithPreDisabled, 'utf8');
+
+    const uiEndToEnd = await startRecoveryUiServer({
+      dshHome,
+      profile: 'desktop',
+      openBrowser: false,
+      lang: 'auto',
+      errorExcerpt: 'locale: en-US\ndemo-crash-plugin: intentional crash',
+      onAutoBisect: async () => ({
+        culprit: 'demo-crash-plugin',
+        culprits: ['demo-crash-plugin'],
+        preservedCount: 3,
+        totalPlugins: uiPlugins.length,
+        plugins: uiPlugins,
+        selectionSaved: false,
+      }),
+      onApplySelection: async ({ disabledIds, enabledIds }) => {
+        const origDisabledIds = new Set(
+          buildUiPluginList(yamlWithPreDisabled, [], new Set(), { preserveExistingDisabled: true })
+            .filter((p) => p.originallyDisabled)
+            .map((p) => p.id),
+        );
+        const updated = setDisabledPluginsInYaml(yamlWithPreDisabled, disabledIds, {
+          enableIds: enabledIds,
+          appendOverrides: true,
+        });
+        fs.writeFileSync(patchPath, updated, 'utf8');
+        const nextPlugins = buildUiPluginList(updated, [], new Set(disabledIds), {
+          preserveExistingDisabled: false,
+          origDisabledIds,
+        });
+        return {
+          plugins: nextPlugins,
+          preservedCount: nextPlugins.filter((p) => p.protected || !p.disabled).length,
+          totalPlugins: nextPlugins.length,
+        };
+      },
+    });
+    try {
+      const autoHtml = await (await fetch(uiEndToEnd.url)).text();
+      assert.match(autoHtml, /<html lang="en">/);
+      await fetch(`${uiEndToEnd.url}api/auto-bisect`, {
+        method: 'POST',
+        headers: { 'X-Bisect-Token': uiEndToEnd.token },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const bisectedState = await (
+        await fetch(`${uiEndToEnd.url}api/state`, { headers: { 'X-Bisect-Token': uiEndToEnd.token } })
+      ).json();
+      assert.equal(bisectedState.plugins.find((p) => p.id === 'tool-executor-alt')?.disabled, true);
+      assert.equal(bisectedState.plugins.find((p) => p.id === 'tool-executor-alt')?.originallyDisabled, true);
+
+      const disabledIds = bisectedState.plugins.filter((p) => !p.protected && p.disabled).map((p) => p.id);
+      const enabledIds = bisectedState.plugins.filter((p) => p.protected || !p.disabled).map((p) => p.id);
+      const appliedState = await (
+        await fetch(`${uiEndToEnd.url}api/apply-selection`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Bisect-Token': uiEndToEnd.token },
+          body: JSON.stringify({ disabledIds, enabledIds }),
+        })
+      ).json();
+      assert.equal(appliedState.selectionSaved, true);
+      const savedParsed = parseCordisPatch(fs.readFileSync(patchPath, 'utf8'));
+      assert.equal(savedParsed.activePlugins.some((p) => p.id === 'tool-executor-alt'), false);
+      assert.equal(savedParsed.activePlugins.some((p) => p.id === 'demo-crash-plugin'), false);
+      assert.equal(savedParsed.activePlugins.some((p) => p.id === 'healthy-plugin'), true);
+    } finally {
+      await uiEndToEnd.close();
+    }
+
+    // 2. Theme-color meta tags, no 127.0.0.1 header clutter, and window.close() auto-close wiring
+    const recHtml = renderRecoveryDialogHtml({ token: 'tok', lang: 'en', initialState: { phase: 'prompt' } });
+    assert.match(recHtml, /<meta name="theme-color" content="#ffffff"/);
+    assert.match(recHtml, /<meta name="theme-color" content="#0f172a"/);
+    assert.doesNotMatch(recHtml, /127\.0\.0\.1/);
+    assert.match(recHtml, /window\.close\(\)/);
+    assert.match(recHtml, /tryCloseWindow\(\)/);
+
+    const setupHtml = renderSetupDialogHtml({ token: 'tok', lang: 'en', initialState: { version: '0.4.7' } });
+    assert.match(setupHtml, /<meta name="theme-color" content="#ffffff"/);
+    assert.match(setupHtml, /data-lang="/);
+    assert.match(setupHtml, /id:\s*'auto'/);
+    assert.match(setupHtml, /id:\s*'zh'/);
+    assert.match(setupHtml, /id:\s*'en'/);
+    assert.doesNotMatch(setupHtml, /127\.0\.0\.1/);
+    assert.match(setupHtml, /window\.close\(\)/);
+
+    // 3. Language auto-detection & normalization
+    assert.equal(normalizeLangPreference('en-US'), 'en');
+    assert.equal(normalizeLangPreference('zh-CN'), 'zh');
+    assert.equal(normalizeLangPreference('unknown'), 'auto');
+    assert.equal(resolveUserLanguage({ explicitLang: 'auto', logText: 'locale: en-US\n', dshHome }), 'en');
+    assert.equal(resolveUserLanguage({ explicitLang: 'auto', logText: 'locale: zh-CN\n', dshHome }), 'zh');
+    assert.equal(resolveUserLanguage({ explicitLang: 'auto', acceptLanguage: 'en-US,en;q=0.9', dshHome }), 'en');
+
+    // 4. Setup UI server language switcher persists preference to bisect-guard.json and updates state/HTML
+    const setupSrv = await startSetupUiServer({
+      dshHome,
+      profile: 'desktop',
+      openBrowser: false,
+      lang: 'auto',
+    });
+    try {
+      const switchEn = await (
+        await fetch(`${setupSrv.url}api/preview`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Bisect-Token': setupSrv.token },
+          body: JSON.stringify({ langPreference: 'en' }),
+        })
+      ).json();
+      assert.equal(switchEn.lang, 'en');
+      assert.equal(switchEn.langPreference, 'en');
+      assert.equal(readGuardConfig(dshHome).langPreference, 'en');
+      assert.equal(resolveUserLanguage({ explicitLang: 'auto', logText: 'locale: zh-CN\n', dshHome }), 'en');
+
+      const switchZh = await (
+        await fetch(`${setupSrv.url}api/preview`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Bisect-Token': setupSrv.token },
+          body: JSON.stringify({ langPreference: 'zh' }),
+        })
+      ).json();
+      assert.equal(switchZh.lang, 'zh');
+      assert.equal(readGuardConfig(dshHome).langPreference, 'zh');
+    } finally {
+      await setupSrv.close();
+    }
+
+    // 5. client.js supports English labels dynamically via navigator.language and status.lang
+    const clientCode = fs.readFileSync(path.resolve(process.cwd(), 'client.js'), 'utf8');
+    let enLoaded = null;
+    let enComp = null;
+    let enStates = [];
+    let enHookIdx = 0;
+    const mockReact = {
+      createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+      useState: (init) => {
+        const i = enHookIdx++;
+        if (!(i in enStates)) enStates[i] = typeof init === 'function' ? init() : init;
+        return [enStates[i], (v) => { enStates[i] = typeof v === 'function' ? v(enStates[i]) : v; }];
+      },
+      useEffect: () => {},
+      useCallback: (fn) => fn,
+    };
+    vm.runInNewContext(clientCode, {
+      window: { __ModuleLoader__: { load: (def) => { enLoaded = def.factory((m) => (m === 'react' ? mockReact : {})); } } },
+      navigator: { language: 'en-US' },
+      document: { documentElement: { lang: 'en' }, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({ enabled: false, running: false }) }),
+      setInterval,
+      clearInterval,
+    });
+    enLoaded.apply({
+      slots: {
+        inject: (_n, fn) => fn(),
+        register: (_s, Comp) => { enComp = Comp; return () => {}; },
+      },
+    });
+    enStates = [{ enabled: false, running: false, watchPid: null, lastError: '', langPreference: 'auto', unreachable: false, loading: false, busy: false }];
+    enHookIdx = 0;
+    const btnOffEn = enComp();
+    assert.equal(btnOffEn.children[1].children[0], 'Guard: Off');
+
+    enStates = [{ enabled: true, running: true, watchPid: 123, lastError: '', lang: 'en', langPreference: 'en', unreachable: false, loading: false, busy: false }];
+    enHookIdx = 0;
+    const btnOnEn = enComp();
+    assert.equal(btnOnEn.children[1].children[0], 'Guard: On');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 
 

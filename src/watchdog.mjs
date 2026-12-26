@@ -47,12 +47,87 @@ export function appendWatchdogLog(dshHome, message) {
   }
 }
 
+export function normalizeLangPreference(value) {
+  const v = String(value || '').trim().toLowerCase();
+  if (v === 'zh' || v === 'en' || v === 'auto') return v;
+  if (/^zh\b/i.test(v)) return 'zh';
+  if (/^en\b/i.test(v)) return 'en';
+  return 'auto';
+}
+
+function normalizeLocaleTag(locale) {
+  const s = String(locale || '').trim();
+  if (!s) return '';
+  const low = s.toLowerCase();
+  if (low === 'c' || low === 'posix' || low === 'und' || low === 'c.utf-8' || low === 'c.utf8') {
+    return '';
+  }
+  if (/^zh\b/i.test(s)) return 'zh';
+  if (/^[a-z]{2,3}(?:[-_][A-Za-z0-9]+)*/i.test(s)) return 'en';
+  return '';
+}
+
+export function resolveUserLanguage({
+  explicitLang = '',
+  dshHome = '',
+  logText = '',
+  acceptLanguage = '',
+  intlLocale,
+} = {}) {
+  const exp = String(explicitLang || '').trim().toLowerCase();
+  if (exp === 'zh' || exp === 'en') return exp;
+
+  if (dshHome) {
+    const pref = readGuardConfig(dshHome).langPreference;
+    if (pref === 'zh' || pref === 'en') return pref;
+  }
+
+  if (logText) {
+    const m = /^locale\s*:\s*([^\r\n]+)/im.exec(String(logText));
+    if (m) {
+      const fromLog = normalizeLocaleTag(m[1]);
+      if (fromLog) return fromLog;
+    }
+  }
+
+  if (acceptLanguage) {
+    for (const part of String(acceptLanguage).split(',')) {
+      const tag = part.split(';')[0].trim();
+      const fromHeader = normalizeLocaleTag(tag);
+      if (fromHeader) return fromHeader;
+    }
+  }
+
+  const envLocale =
+    process.env.DSH_LANG ||
+    process.env.LC_ALL ||
+    process.env.LC_MESSAGES ||
+    process.env.LANG ||
+    '';
+  const fromEnv = normalizeLocaleTag(envLocale);
+  if (fromEnv) return fromEnv;
+
+  let resolvedIntl = intlLocale;
+  if (resolvedIntl === undefined) {
+    try {
+      resolvedIntl = Intl.DateTimeFormat().resolvedOptions().locale;
+    } catch {
+      resolvedIntl = '';
+    }
+  }
+  const fromIntl = normalizeLocaleTag(resolvedIntl);
+  if (fromIntl) return fromIntl;
+
+  return 'zh';
+}
+
 export function readGuardConfig(dshHome) {
   const filePath = getGuardConfigPath(dshHome);
   if (!fs.existsSync(filePath)) {
     return {
       enabled: false,
       profile: 'web',
+      langPreference: 'auto',
       watchPid: null,
       targetPid: null,
       lastError: '',
@@ -65,6 +140,7 @@ export function readGuardConfig(dshHome) {
     return {
       enabled: Boolean(raw?.enabled),
       profile: typeof raw?.profile === 'string' && raw.profile ? raw.profile : 'web',
+      langPreference: normalizeLangPreference(raw?.langPreference),
       watchPid: Number.isInteger(raw?.watchPid) && raw.watchPid > 0 ? raw.watchPid : null,
       targetPid: Number.isInteger(raw?.targetPid) && raw.targetPid > 0 ? raw.targetPid : null,
       lastError: typeof raw?.lastError === 'string' ? raw.lastError : '',
@@ -75,6 +151,7 @@ export function readGuardConfig(dshHome) {
     return {
       enabled: false,
       profile: 'web',
+      langPreference: 'auto',
       watchPid: null,
       targetPid: null,
       lastError: '',
@@ -89,6 +166,9 @@ export function writeGuardConfig(dshHome, patch = {}) {
   const next = {
     ...prev,
     ...patch,
+    ...(patch.langPreference !== undefined
+      ? { langPreference: normalizeLangPreference(patch.langPreference) }
+      : {}),
     updatedAt: new Date().toISOString(),
   };
   fs.mkdirSync(dshHome, { recursive: true });
@@ -119,12 +199,15 @@ export function recordWatchdogError(dshHome, error) {
 export function getWatchdogStatus(dshHome) {
   const cfg = readGuardConfig(dshHome);
   const running = Boolean(cfg.watchPid && isPidAlive(cfg.watchPid));
+  const lang = resolveUserLanguage({ dshHome });
   return {
     enabled: cfg.enabled,
     running,
     watchPid: running ? cfg.watchPid : null,
     targetPid: running ? cfg.targetPid : null,
     profile: cfg.profile,
+    langPreference: cfg.langPreference,
+    lang,
     lastError: cfg.lastError || '',
     lastErrorAt: cfg.lastErrorAt || null,
     updatedAt: cfg.updatedAt,
@@ -208,7 +291,7 @@ export function spawnWatchdogSidecar({
   dshHome,
   profile = 'web',
   targetPid = process.pid,
-  lang = 'zh',
+  lang = 'auto',
   nodeBin = process.execPath,
   cliPath = DEFAULT_CLI_PATH,
   launchCmd = '',
@@ -245,7 +328,7 @@ export function spawnWatchdogSidecar({
     '--profile',
     profile || cfg.profile || 'web',
     '--lang',
-    lang || 'zh',
+    lang || 'auto',
   ];
   if (launchCmd) {
     args.push('--launch-cmd', launchCmd);

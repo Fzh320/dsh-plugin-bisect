@@ -1,8 +1,8 @@
-# dsh-plugin-bisect (v0.4.6)
+# dsh-plugin-bisect (v0.4.7)
 
 > **When a DSH update breaks a plugin and crashes startup, toggle Guard in the bottom-left sidebar, auto-bisect in isolation, and restart DSH with 1 click.**
 
-`dsh-plugin-bisect` adds an opt-in **Guard** switch in DSH's bottom-left footer (`sidebar.footer.action`) backed by a detached plain-Node parallel watchdog (`--watch`). When a plugin crashes DSH or triggers a host reset, it binary-searches in `os.tmpdir()` isolation, shows a clean **checkbox list (`Running` / `Disabled` / `Protected`)** so you choose which plugins to disable, creates a timestamped backup, and lets you click **Restart DSH** to return to work immediately.
+`dsh-plugin-bisect` adds an opt-in **Guard** switch (`Guard: Off / On` or `守护: 关 / 开`, with automatic `Auto / 中文 / English` detection and setup switcher) in DSH's bottom-left footer (`sidebar.footer.action`) backed by a detached plain-Node parallel watchdog (`--watch`). When a plugin crashes DSH or triggers a host reset, it checks in `os.tmpdir()` isolation, lets you confirm which plugins to keep enabled (preserving any already-disabled plugins), auto-closes when finished, and restarts DSH cleanly.
 
 [简体中文说明](./README.zh-CN.md) · [Upstream PR Proposal](./docs/UPSTREAM_PR_PROPOSAL.md)
 

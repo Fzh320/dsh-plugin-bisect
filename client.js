@@ -68,6 +68,8 @@ window.__ModuleLoader__.load({
         running: false,
         watchPid: null,
         lastError: '',
+        langPreference: 'auto',
+        lang: '',
         unreachable: false,
         loading: true,
         busy: false,
@@ -92,6 +94,8 @@ window.__ModuleLoader__.load({
             running: Boolean(data?.running),
             watchPid: data?.watchPid || null,
             lastError: typeof data?.lastError === 'string' ? data.lastError : '',
+            langPreference: data?.langPreference || prev.langPreference || 'auto',
+            lang: data?.lang === 'zh' || data?.lang === 'en' ? data.lang : prev.lang,
             unreachable: false,
             loading: false,
           }));
@@ -164,7 +168,8 @@ window.__ModuleLoader__.load({
           });
           if (res.ok) {
             const data = await res.json();
-            setStatus({
+            setStatus((prev) => ({
+              ...prev,
               enabled: Boolean(data?.enabled),
               running: Boolean(data?.running),
               watchPid: data?.watchPid || null,
@@ -174,10 +179,12 @@ window.__ModuleLoader__.load({
                   : typeof data?.lastError === 'string'
                     ? data.lastError
                     : '',
+              langPreference: data?.langPreference || prev.langPreference || 'auto',
+              lang: data?.lang === 'zh' || data?.lang === 'en' ? data.lang : prev.lang,
               unreachable: false,
               loading: false,
               busy: false,
-            });
+            }));
             return;
           }
           setStatus((prev) => ({
@@ -208,26 +215,63 @@ window.__ModuleLoader__.load({
             ? 'degraded'
             : 'off';
 
-      const label = status.busy
-        ? '处理中…'
-        : status.unreachable
-          ? '守护: 失联'
-          : !active
-            ? '守护: 关'
-            : isDegraded
-              ? '守护: 异常'
-              : '守护: 开';
+      const browserLocale =
+        (typeof document !== 'undefined' && document.documentElement?.lang) ||
+        (typeof navigator !== 'undefined' &&
+          ((Array.isArray(navigator.languages) && navigator.languages[0]) || navigator.language)) ||
+        '';
+      const resolvedLang =
+        status.langPreference === 'zh' || status.langPreference === 'en'
+          ? status.langPreference
+          : browserLocale
+            ? /^zh\b/i.test(browserLocale)
+              ? 'zh'
+              : 'en'
+            : status.lang === 'en' || status.lang === 'zh'
+              ? status.lang
+              : 'zh';
+      const isEn = resolvedLang === 'en';
 
-      const errorSuffix = status.lastError ? '（' + status.lastError + '）' : '';
+      const label = status.busy
+        ? isEn
+          ? 'Working…'
+          : '处理中…'
+        : status.unreachable
+          ? isEn
+            ? 'Guard: Offline'
+            : '守护: 失联'
+          : !active
+            ? isEn
+              ? 'Guard: Off'
+              : '守护: 关'
+            : isDegraded
+              ? isEn
+                ? 'Guard: Issue'
+                : '守护: 异常'
+              : isEn
+                ? 'Guard: On'
+                : '守护: 开';
+
+      const errorSuffix = status.lastError
+        ? isEn
+          ? ' (' + status.lastError + ')'
+          : '（' + status.lastError + '）'
+        : '';
       const title = status.unreachable
-        ? '无法连接守护状态接口' + errorSuffix + '，点击重试'
+        ? isEn
+          ? 'Crash Guard unavailable' + errorSuffix + ' — click to retry'
+          : '暂无法连接防崩守护' + errorSuffix + '，点击重试'
         : !active
-          ? '防崩守护已关闭（点击开启并行看门狗）'
+          ? isEn
+            ? 'Crash Guard is off (click to enable)'
+            : '防崩守护已关闭（点击开启）'
           : isDegraded
-            ? '守护已开启，但看门狗当前未运行' + errorSuffix + '（点击重试拉起）'
-            : '防崩守护看门狗正在运行' +
-              (status.watchPid ? '（PID ' + status.watchPid + '）' : '') +
-              '，点击关闭';
+            ? isEn
+              ? 'Crash Guard paused' + errorSuffix + ' (click to restart)'
+              : '防崩守护未运行' + errorSuffix + '（点击重试）'
+            : isEn
+              ? 'Crash Guard is active (click to turn off)'
+              : '防崩守护已开启，崩溃时自动排查插件（点击关闭）';
 
       const accent =
         visualState === 'unreachable'

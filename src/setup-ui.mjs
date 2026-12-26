@@ -15,6 +15,12 @@ import {
   handleAppIconRequest,
   openLocalUrl,
 } from './recovery-ui.mjs';
+import {
+  normalizeLangPreference,
+  readGuardConfig,
+  resolveUserLanguage,
+  writeGuardConfig,
+} from './watchdog.mjs';
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -43,8 +49,8 @@ export function renderSetupDialogHtml({
 } = {}) {
   const isEn = lang === 'en';
   const title = isEn
-    ? 'dsh-plugin-bisect · Guard Launcher Setup'
-    : 'dsh-plugin-bisect · 启动入口配置';
+    ? 'DeepSeek Harness · Guard Setup'
+    : '启动入口与守护配置';
   const bootstrap = safeJsonForScript({ token, lang, initialState });
 
   return `<!doctype html>
@@ -52,6 +58,9 @@ export function renderSetupDialogHtml({
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0f172a" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#ffffff" />
   ${APP_ICON_LINK_TAGS}
   <title>${escapeHtml(title)}</title>
   <style>
@@ -133,35 +142,35 @@ export function renderSetupDialogHtml({
       color: var(--ink-muted);
       margin-bottom: 4px;
     }
-    .body { flex: 1; padding: 20px 24px 18px; }
+    .body { flex: 1; padding: 16px 20px 14px; }
     h1 {
       margin: 0;
-      font-size: 18px;
+      font-size: 16.5px;
       font-weight: 600;
       letter-spacing: -0.015em;
       line-height: 1.35;
     }
     .subhint {
-      margin: 6px 0 0;
-      font-size: 13.5px;
-      line-height: 1.55;
+      margin: 5px 0 0;
+      font-size: 13px;
+      line-height: 1.5;
       color: var(--ink-secondary);
     }
     .summary {
-      margin-top: 16px;
+      margin-top: 12px;
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 12px;
-      padding: 12px 0;
+      gap: 10px;
+      padding: 10px 0;
       border-top: 1px solid var(--divider);
       border-bottom: 1px solid var(--divider);
       font-variant-numeric: tabular-nums;
     }
-    .stat-label { font-size: 11.5px; color: var(--ink-muted); }
+    .stat-label { font-size: 11px; color: var(--ink-muted); }
     .stat-val {
-      margin-top: 3px;
+      margin-top: 2px;
       font-family: var(--mono);
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 600;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -170,9 +179,9 @@ export function renderSetupDialogHtml({
     .ok { color: var(--emerald); }
     .warn { color: var(--amber); }
     .form-grid {
-      margin-top: 16px;
+      margin-top: 12px;
       display: grid;
-      gap: 12px;
+      gap: 10px;
     }
     .row-between {
       display: flex;
@@ -267,29 +276,31 @@ export function renderSetupDialogHtml({
       color: var(--crimson-text);
     }
     .preview-box {
-      margin-top: 14px;
+      margin-top: 10px;
       border: 1px solid var(--border);
       border-radius: 8px;
       background: var(--subtle);
       overflow: hidden;
     }
     .preview-head {
-      padding: 8px 12px;
+      padding: 7px 11px;
       border-bottom: 1px solid var(--border);
       font-family: var(--mono);
-      font-size: 11.5px;
+      font-size: 11px;
       color: var(--ink-secondary);
       word-break: break-all;
     }
     .preview-code {
       margin: 0;
-      padding: 10px 12px;
+      padding: 8px 11px;
       font-family: var(--mono);
-      font-size: 11.5px;
-      line-height: 1.55;
+      font-size: 11px;
+      line-height: 1.45;
       color: var(--ink-code);
       white-space: pre-wrap;
       word-break: break-all;
+      max-height: 76px;
+      overflow: auto;
     }
     .footer {
       margin-top: auto;
@@ -298,7 +309,7 @@ export function renderSetupDialogHtml({
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 12px 24px;
+      padding: 10px 20px;
       background: var(--subtle);
       border-top: 1px solid var(--divider);
     }
@@ -339,52 +350,58 @@ export function renderSetupDialogHtml({
     const lang = BOOT.lang === 'en' ? 'en' : 'zh';
     const zh = {
       title: '启动入口与守护配置',
-      subtitle: '不改动 DSH 原程序与原快捷方式，只额外生成独立的守护启动入口；平时无感透传，崩溃时自动弹出二分恢复窗口。',
-      sProfile: '当前配置集',
-      sPlugins: '可排查插件 / 备份',
-      sLauncher: '守护入口状态',
-      installedOk: '已生成受保护入口',
-      notInstalled: '尚未生成',
-      platformLabel: '目标平台',
-      cmdLabel: 'DSH 启动命令或桌面可执行文件路径',
-      outLabel: '入口写入目录（默认桌面）',
-      uiToggle: '崩溃时自动弹出图形恢复窗口（--ui）',
-      targetPrefix: '目标文件：',
-      btnCreate: '创建 / 更新防崩启动入口',
+      subtitle: '不修改原程序，只在需要时创建独立的防崩启动入口；平时正常启动，崩溃时自动弹出修复窗口。',
+      sProfile: '配置集',
+      sPlugins: '插件 / 备份',
+      sLauncher: '入口状态',
+      installedOk: '已创建',
+      notInstalled: '未创建',
+      unmanagedFile: '已有同名文件',
+      langLabel: '界面语言',
+      langAuto: '自动',
+      platformLabel: '系统平台',
+      cmdLabel: 'DSH 启动命令或程序路径',
+      outLabel: '保存位置（默认桌面）',
+      uiToggle: '崩溃时弹出修复窗口',
+      targetPrefix: '目标路径：',
+      btnCreate: '创建 / 更新入口',
       btnRemove: '移除入口',
-      btnRestore: '恢复最近 .bak 备份',
-      btnTestPopup: '预览崩溃弹窗',
-      btnClose: '完成退出',
-      closedTitle: '配置向导已关闭',
+      btnRestore: '恢复备份',
+      btnTestPopup: '预览弹窗',
+      btnClose: '完成',
+      closedTitle: '设置已关闭',
       closedSub: '你可以关闭此窗口。',
       noBackup: '无备份',
       pluginsUnit: '个插件',
     };
     const en = {
       title: 'Guard Launcher Setup',
-      subtitle: 'Never modifies DSH binaries or your original shortcut. Creates an opt-in guard launcher that passes through silently unless DSH crashes.',
+      subtitle: 'Leaves DSH intact and creates a safe launcher shortcut. Passes through normally unless a crash happens.',
       sProfile: 'Profile',
-      sPlugins: 'Plugins / Latest backup',
-      sLauncher: 'Guard launcher status',
-      installedOk: 'Created & protected',
-      notInstalled: 'Not created yet',
+      sPlugins: 'Plugins / Backup',
+      sLauncher: 'Launcher',
+      installedOk: 'Created',
+      notInstalled: 'Not created',
+      unmanagedFile: 'Existing file',
+      langLabel: 'Language',
+      langAuto: 'Auto',
       platformLabel: 'Platform',
-      cmdLabel: 'DSH launch command or desktop executable path',
-      outLabel: 'Output directory (defaults to Desktop)',
-      uiToggle: 'Open graphical crash recovery dialog on crash (--ui)',
-      targetPrefix: 'Target file: ',
-      btnCreate: 'Create / Update Guard Launcher',
-      btnRemove: 'Remove launcher',
-      btnRestore: 'Restore latest backup',
-      btnTestPopup: 'Preview recovery popup',
+      cmdLabel: 'DSH command or executable path',
+      outLabel: 'Save folder (defaults to Desktop)',
+      uiToggle: 'Show recovery window when a crash happens',
+      targetPrefix: 'File: ',
+      btnCreate: 'Create / Update',
+      btnRemove: 'Remove',
+      btnRestore: 'Restore Backup',
+      btnTestPopup: 'Preview Popup',
       btnClose: 'Done',
-      closedTitle: 'Setup wizard closed',
+      closedTitle: 'Setup closed',
       closedSub: 'You may close this window.',
       noBackup: 'none',
       pluginsUnit: 'plugins',
     };
-    const t = lang === 'en' ? en : zh;
     let form = {
+      langPreference: state.langPreference || 'auto',
       platform: state.platform || 'win32',
       launchCmd: state.launchCmd || 'dsh web',
       outDir: state.outDir || '',
@@ -400,6 +417,12 @@ export function renderSetupDialogHtml({
         .replace(/"/g, '&quot;');
     }
 
+    function tryCloseWindow() {
+      try { window.open('', '_self'); } catch {}
+      try { window.close(); } catch {}
+      setTimeout(() => { try { window.close(); } catch {} }, 80);
+    }
+
     async function callApi(path, body) {
       const res = await fetch(path, {
         method: 'POST',
@@ -411,15 +434,23 @@ export function renderSetupDialogHtml({
       });
       if (res.ok) {
         state = await res.json();
+        if (state.langPreference) {
+          form.langPreference = state.langPreference;
+        }
         render();
       }
     }
 
     function render() {
       const el = document.getElementById('app');
+      const curLang = (state.lang || lang) === 'en' ? 'en' : 'zh';
+      const t = curLang === 'en' ? en : zh;
+      document.documentElement.lang = curLang === 'en' ? 'en' : 'zh-CN';
+      document.title = t.title;
+
       if (closed) {
         el.innerHTML =
-          '<section class="body"><div class="kicker">dsh-plugin-bisect · 127.0.0.1</div><h1>' + esc(t.closedTitle) + '</h1><p class="subhint">' + esc(t.closedSub) + '</p></section>';
+          '<section class="body"><h1>' + esc(t.closedTitle) + '</h1><p class="subhint">' + esc(t.closedSub) + '</p></section>';
         return;
       }
 
@@ -431,17 +462,16 @@ export function renderSetupDialogHtml({
 
       const candHtml = candidates.map((c, idx) =>
         '<button type="button" class="cand-btn" data-cand="' + idx + '">' +
-        esc((lang === 'en' ? c.labelEn : c.labelZh) + ': ' + c.cmd) +
+        esc((curLang === 'en' ? c.labelEn : c.labelZh) + ': ' + c.cmd) +
         '</button>'
       ).join('');
 
       const statusText = launcher.exists
-        ? (launcher.managedByBisect ? t.installedOk : 'Existing unmanaged file')
+        ? (launcher.managedByBisect ? t.installedOk : t.unmanagedFile)
         : t.notInstalled;
 
       el.innerHTML =
         '<section class="body">' +
-          '<div class="kicker">dsh-plugin-bisect · v' + esc(state.version || '0.4.6') + ' · 127.0.0.1</div>' +
           '<h1>' + esc(t.title) + '</h1>' +
           '<p class="subhint">' + esc(t.subtitle) + '</p>' +
           '<div class="summary">' +
@@ -450,6 +480,18 @@ export function renderSetupDialogHtml({
             '<div><div class="stat-label">' + esc(t.sLauncher) + '</div><div class="stat-val ' + (launcher.exists ? 'ok' : 'warn') + '">' + esc(statusText) + '</div></div>' +
           '</div>' +
           '<div class="form-grid">' +
+            '<div class="row-between">' +
+              '<span style="font-size:12px;font-weight:500;color:var(--ink-secondary)">' + esc(t.langLabel) + '</span>' +
+              '<div class="segmented" role="group" aria-label="' + esc(t.langLabel) + '">' +
+                [
+                  { id: 'auto', label: t.langAuto },
+                  { id: 'zh', label: '中文' },
+                  { id: 'en', label: 'English' },
+                ].map((opt) =>
+                  '<button type="button" class="seg-btn ' + (form.langPreference === opt.id ? 'active' : '') + '" data-lang="' + opt.id + '">' + esc(opt.label) + '</button>'
+                ).join('') +
+              '</div>' +
+            '</div>' +
             '<div class="row-between">' +
               '<span style="font-size:12px;font-weight:500;color:var(--ink-secondary)">' + esc(t.platformLabel) + '</span>' +
               '<div class="segmented" role="group" aria-label="' + esc(t.platformLabel) + '">' +
@@ -502,6 +544,12 @@ export function renderSetupDialogHtml({
         callApi('/api/preview', form);
       };
 
+      el.querySelectorAll('[data-lang]').forEach((btn) => {
+        btn.onclick = () => {
+          form.langPreference = btn.getAttribute('data-lang') || 'auto';
+          callApi('/api/preview', form);
+        };
+      });
       el.querySelectorAll('[data-plat]').forEach((btn) => {
         btn.onclick = () => {
           form.platform = btn.getAttribute('data-plat');
@@ -526,6 +574,7 @@ export function renderSetupDialogHtml({
         await fetch('/api/close', { method: 'POST', headers: { 'X-Bisect-Token': BOOT.token } });
         closed = true;
         render();
+        tryCloseWindow();
       };
     }
 
@@ -545,11 +594,11 @@ export async function startSetupUiServer({
   profile,
   outDir = '',
   launchCmd = '',
-  lang = 'zh',
+  lang = 'auto',
   platform = process.platform,
   openBrowser = true,
   cliPath,
-  version = '0.4.6',
+  version = '0.4.7',
   getDoctorSummary,
   buildLauncherPreview = buildGuardLauncherSpec,
   onRestoreBackup,
@@ -564,17 +613,34 @@ export async function startSetupUiServer({
     candidates[0]?.cmd ||
     'dsh web';
   const defaultOutDir = outDir || detectDesktopDir({ platform: resolvedPlatform, dshHome });
+  const initialLangPref =
+    lang === 'zh' || lang === 'en'
+      ? lang
+      : dshHome
+        ? readGuardConfig(dshHome).langPreference
+        : 'auto';
 
   const currentPrefs = {
     platform: resolvedPlatform,
     launchCmd: initialCmd,
     outDir: defaultOutDir,
     useUi: true,
+    langPreference: initialLangPref,
   };
 
   let feedback = null;
+  let lastAcceptLanguage = '';
 
-  const computeState = () => {
+  const resolveActiveLang = (acceptLanguage = lastAcceptLanguage) =>
+    resolveUserLanguage({
+      explicitLang: currentPrefs.langPreference,
+      dshHome,
+      acceptLanguage,
+    });
+
+  const computeState = (acceptLanguage = lastAcceptLanguage) => {
+    const activeLang = resolveActiveLang(acceptLanguage);
+    const launcherLang = currentPrefs.langPreference === 'auto' ? 'auto' : activeLang;
     const doctor = getDoctorSummary ? getDoctorSummary() : {
       profile: profile || 'web',
       activePluginCount: 0,
@@ -589,7 +655,7 @@ export async function startSetupUiServer({
       launchCmd: currentPrefs.launchCmd,
       useUi: currentPrefs.useUi,
       cliPath,
-      lang,
+      lang: launcherLang,
     });
     const preview = buildLauncherPreview
       ? buildLauncherPreview({
@@ -600,12 +666,14 @@ export async function startSetupUiServer({
           launchCmd: currentPrefs.launchCmd,
           useUi: currentPrefs.useUi,
           cliPath,
-          lang,
+          lang: launcherLang,
         })
       : { filePath: launcher.filePath, contents: '' };
 
     return {
       version,
+      lang: activeLang,
+      langPreference: currentPrefs.langPreference,
       platform: currentPrefs.platform,
       launchCmd: currentPrefs.launchCmd,
       outDir: currentPrefs.outDir,
@@ -661,10 +729,12 @@ export async function startSetupUiServer({
     }
 
     if (req.method === 'GET' && reqPath === '/') {
+      lastAcceptLanguage = req.headers['accept-language'] || lastAcceptLanguage;
+      const snapshot = computeState(lastAcceptLanguage);
       const html = renderSetupDialogHtml({
         token,
-        lang,
-        initialState: computeState(),
+        lang: snapshot.lang,
+        initialState: snapshot,
       });
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
@@ -693,6 +763,12 @@ export async function startSetupUiServer({
       if (typeof body.launchCmd === 'string') currentPrefs.launchCmd = body.launchCmd;
       if (typeof body.outDir === 'string') currentPrefs.outDir = body.outDir;
       if (typeof body.useUi === 'boolean') currentPrefs.useUi = body.useUi;
+      if (typeof body.langPreference === 'string') {
+        currentPrefs.langPreference = normalizeLangPreference(body.langPreference);
+        if (dshHome) {
+          writeGuardConfig(dshHome, { langPreference: currentPrefs.langPreference });
+        }
+      }
       feedback = null;
       sendJson(200, computeState());
       return;
@@ -708,7 +784,15 @@ export async function startSetupUiServer({
         currentPrefs.outDir = body.outDir.trim();
       }
       if (typeof body.useUi === 'boolean') currentPrefs.useUi = body.useUi;
+      if (typeof body.langPreference === 'string') {
+        currentPrefs.langPreference = normalizeLangPreference(body.langPreference);
+        if (dshHome) {
+          writeGuardConfig(dshHome, { langPreference: currentPrefs.langPreference });
+        }
+      }
 
+      const activeLang = resolveActiveLang();
+      const launcherLang = currentPrefs.langPreference === 'auto' ? 'auto' : activeLang;
       const doctor = getDoctorSummary ? getDoctorSummary() : { profile: profile || 'web' };
       const resInstall = createGuardLauncher({
         platform: currentPrefs.platform,
@@ -718,23 +802,23 @@ export async function startSetupUiServer({
         launchCmd: currentPrefs.launchCmd,
         useUi: currentPrefs.useUi,
         cliPath,
-        lang,
+        lang: launcherLang,
       });
 
       feedback = resInstall.created
         ? {
             ok: true,
             message:
-              lang === 'en'
-                ? `Guard launcher written cleanly to: ${resInstall.filePath}`
-                : `已生成独立防崩启动入口：${resInstall.filePath}（之后请双击它启动 DSH）`,
+              activeLang === 'en'
+                ? `Guard launcher created: ${resInstall.filePath}`
+                : `已创建防崩启动入口：${resInstall.filePath}（之后双击它启动 DSH）`,
           }
         : {
             ok: false,
             message:
-              lang === 'en'
-                ? `Skipped existing unmanaged file: ${resInstall.filePath}`
-                : `检测到同名非本工具文件，已跳过覆盖：${resInstall.filePath}`,
+              activeLang === 'en'
+                ? `Skipped existing file: ${resInstall.filePath}`
+                : `检测到同名文件，已跳过覆盖：${resInstall.filePath}`,
           };
 
       sendJson(200, computeState());
@@ -747,26 +831,27 @@ export async function startSetupUiServer({
       if (typeof body.outDir === 'string' && body.outDir.trim()) {
         currentPrefs.outDir = body.outDir.trim();
       }
+      const activeLang = resolveActiveLang();
       const doctor = getDoctorSummary ? getDoctorSummary() : { profile: profile || 'web' };
       const resRemove = removeGuardLauncher({
         platform: currentPrefs.platform,
         outDir: currentPrefs.outDir || defaultOutDir,
         dshHome,
         profile: doctor.profile || profile || 'web',
-        lang,
+        lang: activeLang,
       });
       feedback = resRemove.removed
         ? {
             ok: true,
             message:
-              lang === 'en'
+              activeLang === 'en'
                 ? `Removed guard launcher: ${resRemove.filePath}`
-                : `已安全移除防崩启动入口：${resRemove.filePath}`,
+                : `已移除启动入口：${resRemove.filePath}`,
           }
         : {
             ok: false,
             message:
-              lang === 'en'
+              activeLang === 'en'
                 ? `Nothing removed (${resRemove.reason}): ${resRemove.filePath}`
                 : `未移除文件（${resRemove.reason}）：${resRemove.filePath}`,
           };
@@ -775,39 +860,41 @@ export async function startSetupUiServer({
     }
 
     if (req.method === 'POST' && reqPath === '/api/restore') {
+      const activeLang = resolveActiveLang();
       const restored = (await onRestoreBackup?.()) || { restored: false };
       feedback = restored.restored
         ? {
             ok: true,
             message:
-              lang === 'en'
-                ? `Restored latest backup: ${restored.backupPath}`
+              activeLang === 'en'
+                ? `Restored backup: ${restored.backupPath}`
                 : `已还原最近备份：${restored.backupPath}`,
           }
         : {
             ok: false,
             message:
-              lang === 'en'
+              activeLang === 'en'
                 ? 'No backup file found to restore.'
-                : '未在配置目录找到可恢复的 .bak 备份文件。',
+                : '未找到可恢复的备份文件。',
           };
       sendJson(200, computeState());
       return;
     }
 
     if (req.method === 'POST' && reqPath === '/api/preview-recovery') {
-      const previewInfo = await onOpenRecoveryPreview?.();
+      const activeLang = resolveActiveLang();
+      const previewInfo = await onOpenRecoveryPreview?.({ lang: activeLang });
       feedback = previewInfo?.url
         ? {
             ok: true,
             message:
-              lang === 'en'
-                ? `Opened recovery dialog preview at ${previewInfo.url}`
-                : `已打开崩溃恢复弹窗预览：${previewInfo.url}`,
+              activeLang === 'en'
+                ? `Opened recovery preview at ${previewInfo.url}`
+                : `已打开恢复弹窗预览：${previewInfo.url}`,
           }
         : {
             ok: false,
-            message: lang === 'en' ? 'Preview unavailable.' : '暂无法启动恢复弹窗预览。',
+            message: activeLang === 'en' ? 'Preview unavailable.' : '暂无法启动恢复弹窗预览。',
           };
       sendJson(200, computeState());
       return;
@@ -828,7 +915,7 @@ export async function startSetupUiServer({
   const url = `http://127.0.0.1:${addr.port}/`;
 
   if (openBrowser) {
-    openLocalUrl(url, { windowWidth: 640, windowHeight: 680 });
+    openLocalUrl(url, { windowWidth: 560, windowHeight: 420 });
   }
 
   return {

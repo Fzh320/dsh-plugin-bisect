@@ -1,8 +1,8 @@
-# dsh-plugin-bisect (v0.4.6)
+# dsh-plugin-bisect (v0.4.7)
 
-> **在 DSH 左下角一键开启防崩守护：崩溃时自动二分坏插件，勾选确认后一键重启 DSH。**
+> **在 DSH 左下角一键开启防崩守护：崩溃时自动排查问题插件，确认后自动保存或一键重启 DSH。**
 
-`dsh-plugin-bisect` 以 DSH 原生插件形态运行，在左下角侧边栏底部（`sidebar.footer.action`）添加一个轻量 **「守护: 关 / 开」** 开关，后台以纯 Node.js 并行启动会话级看门狗（`--watch`）。触发崩溃或被官方重置为 `[]` 时自动弹窗，在 `os.tmpdir()` 隔离沙箱中真实排查定位坏插件，并在定位后展示清晰的**勾选框 + 右侧状态（`正在运行` / `已禁用` / `核心保护`）**，由你勾选确认并保存后，可直接点击 **「重启 DSH」** 顺利恢复！
+`dsh-plugin-bisect` 以 DSH 原生插件形态运行，在左下角侧边栏底部（`sidebar.footer.action`）添加轻量 **「守护: 关 / 开」（支持自动识别并切换中文 / English）** 开关，后台并行守护并在崩溃时自动在 `os.tmpdir()` 隔离环境中排查坏插件，完整保留原本已禁用的冲突插件，处理完毕后自动关闭弹窗或重启 DSH。
 
 [English README](./README.md) · [官方 PR 草案](./docs/UPSTREAM_PR_PROPOSAL.md)
 

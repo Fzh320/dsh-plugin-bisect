@@ -58,14 +58,22 @@ export {
   getWatchdogStatus,
   isPidAlive,
   listHostCrashLogFiles,
+  normalizeLangPreference,
   readGuardConfig,
   recordWatchdogError,
   resolveCrashLogDirs,
+  resolveUserLanguage,
   runWatchdogLoop,
   setGuardEnabled,
   spawnWatchdogSidecar,
   writeGuardConfig,
 } from './watchdog.mjs';
+
+export {
+  buildUiPluginList,
+  runDoctor,
+  runGuardMode,
+} from './guard-cli.mjs';
 
 export {
   apply,

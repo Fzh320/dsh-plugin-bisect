@@ -40,6 +40,7 @@ import {
   getWatchdogStatus,
   recordWatchdogError,
   resolveCrashLogDirs,
+  resolveUserLanguage,
   runWatchdogLoop,
   setGuardEnabled,
 } from './watchdog.mjs';
@@ -1226,6 +1227,36 @@ function createDefaultIO() {
   };
 }
 
+export function buildUiPluginList(
+  yamlText,
+  bundlePlugins = [],
+  disableSet = new Set(),
+  { preserveExistingDisabled = true, origDisabledIds = null } = {},
+) {
+  const parsed = parseCordisPatch(yamlText || '');
+  const merged = mergeProfilePlugins(parsed.entries, bundlePlugins);
+  const byId = new Map();
+  for (const p of merged) {
+    if (isSelfBisectPlugin(p)) continue;
+    const prev = byId.get(p.id);
+    byId.set(p.id, {
+      id: p.id,
+      name: p.name || prev?.name || p.id,
+      protected: Boolean(p.protected || prev?.protected),
+      disabled: Boolean(p.disabled),
+    });
+  }
+  return [...byId.values()].map((p) => ({
+    id: p.id,
+    name: p.name,
+    protected: p.protected,
+    originallyDisabled: origDisabledIds ? origDisabledIds.has(p.id) : Boolean(p.disabled),
+    disabled: p.protected
+      ? false
+      : Boolean((preserveExistingDisabled && p.disabled) || disableSet.has(p.id)),
+  }));
+}
+
 export async function runGuardMode({
   cmdArgs,
   dshHome,
@@ -1313,24 +1344,22 @@ export async function runGuardMode({
       profileDir: target.profileDir,
     });
 
-    const buildUiPlugins = (yamlText, disableSet) => {
-      const parsed = parseCordisPatch(yamlText || '');
-      const merged = mergeProfilePlugins(parsed.entries, bundlePlugins);
-      return merged
-        .filter((p) => !isSelfBisectPlugin(p))
-        .map((p) => ({
-          id: p.id,
-          name: p.name || p.id,
-          protected: Boolean(p.protected),
-          disabled: p.protected ? false : disableSet.has(p.id),
-        }));
-    };
+    const buildUiPlugins = (
+      yamlText,
+      disableSet,
+      { preserveExistingDisabled = true, origDisabledIds = null } = {},
+    ) =>
+      buildUiPluginList(yamlText, bundlePlugins, disableSet, {
+        preserveExistingDisabled,
+        origDisabledIds,
+      });
 
     if (!json && useUi) {
       const errorLog = initialErrorLog;
       let savedBackupPath = '';
       const ui = await startRecoveryUiServer({
         lang,
+        dshHome: target.dshHome,
         sourceLabel: source.sourceLabel,
         usedBackup: source.usedBackup,
         errorExcerpt: errorLog || initialVerdict.summary || `Exit code ${initial.code}`,
@@ -1435,6 +1464,11 @@ export async function runGuardMode({
         },
         onApplySelection: async ({ disabledIds, enabledIds }) => {
           try {
+            const origDisabledIds = new Set(
+              buildUiPlugins(source.yaml, new Set(), { preserveExistingDisabled: true })
+                .filter((p) => p.originallyDisabled)
+                .map((p) => p.id),
+            );
             const updatedYaml = setDisabledPluginsInYaml(source.yaml, disabledIds, {
               enableIds: enabledIds,
               appendOverrides: true,
@@ -1447,7 +1481,10 @@ export async function runGuardMode({
               fs.writeFileSync(target.patchPath, updatedYaml, 'utf8');
             }
             const disabledSet = new Set(disabledIds);
-            const plugins = buildUiPlugins(source.yaml, disabledSet);
+            const plugins = buildUiPlugins(updatedYaml, disabledSet, {
+              preserveExistingDisabled: false,
+              origDisabledIds,
+            });
             const preservedCount = plugins.filter((p) => p.protected || !p.disabled).length;
             return {
               plugins,
@@ -1786,11 +1823,12 @@ export async function openSetupUi({
   profile,
   outDir = '',
   launchCmd = '',
-  lang = 'zh',
+  lang = 'auto',
   platform = process.platform,
   openBrowser = true,
 } = {}) {
   const target = detectDshProfile({ dshHome, profile });
+  const initialLang = resolveUserLanguage({ explicitLang: lang, dshHome: target.dshHome });
   let activePreviewServer = null;
   const setupServer = await startSetupUiServer({
     dshHome: target.dshHome,
@@ -1801,12 +1839,12 @@ export async function openSetupUi({
     platform,
     openBrowser,
     cliPath: CLI_ENTRY_PATH,
-    version: '0.4.6',
+    version: '0.4.7',
     getDoctorSummary: () =>
-      runDoctor({ dshHome: target.dshHome, profile: target.profile, lang }),
+      runDoctor({ dshHome: target.dshHome, profile: target.profile, lang: initialLang }),
     buildLauncherPreview: (opts) => buildGuardLauncherSpec(opts),
     onRestoreBackup: async () => restoreLatestBackup(target.profileDir),
-    onOpenRecoveryPreview: async () => {
+    onOpenRecoveryPreview: async ({ lang: previewLang } = {}) => {
       if (activePreviewServer) {
         try {
           await activePreviewServer.close();
@@ -1814,7 +1852,10 @@ export async function openSetupUi({
           // ignore
         }
       }
-      activePreviewServer = await openRecoveryPreviewDialog({ lang, openBrowser });
+      activePreviewServer = await openRecoveryPreviewDialog({
+        lang: previewLang || initialLang,
+        openBrowser,
+      });
       return { url: activePreviewServer.url };
     },
   });
@@ -1847,7 +1888,7 @@ export function parseArgs(argv) {
     ui: false,
     previewUi: false,
     help: false,
-    lang: 'zh',
+    lang: 'auto',
     dshHome: '',
     profile: '',
     checkCmd: '',
@@ -1935,7 +1976,7 @@ Options:
   --profile <name>    Override profile name (DSH_PROFILE_DIR > DSH_PROFILE > web/default)
   --dry-run           Preview culprit(s) & report without modifying real config
   --json              Print machine-readable JSON result
-  --lang zh|en        Output language (default: zh)
+  --lang auto|zh|en   Output language (default: auto)
   -h, --help          Show this help text
 `);
 }
@@ -1948,6 +1989,8 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   const target = detectDshProfile({ dshHome: opts.dshHome, profile: opts.profile });
+  const rawLangOpt = opts.lang;
+  opts.lang = resolveUserLanguage({ explicitLang: rawLangOpt, dshHome: target.dshHome });
   const copy = getCopy(opts.lang);
 
   if (opts.installLauncher) {
@@ -2105,6 +2148,11 @@ export async function main(argv = process.argv.slice(2)) {
             // ignore
           }
         }
+        const crashLang = resolveUserLanguage({
+          explicitLang: rawLangOpt,
+          dshHome: target.dshHome,
+          logText: crashLogText,
+        });
         const crashDetectedBinary = !explicitLaunchCmd
           ? detectDshLaunchCandidates({
               dshHome: target.dshHome,
@@ -2114,27 +2162,30 @@ export async function main(argv = process.argv.slice(2)) {
           : '';
         const effectiveLaunchCmd = explicitLaunchCmd || crashDetectedBinary || startupDetectedBinary || '';
         const effectiveLaunchTokens = effectiveLaunchCmd ? splitCommandString(effectiveLaunchCmd) : [];
-        const buildPluginsList = (yamlText, disableSet) => {
-          const parsed = parseCordisPatch(yamlText || '');
-          return mergeProfilePlugins(parsed.entries, bundlePlugins)
-            .filter((p) => !isSelfBisectPlugin(p))
-            .map((p) => ({
-              id: p.id,
-              name: p.name || p.id,
-              protected: Boolean(p.protected),
-              disabled: p.protected ? false : disableSet.has(p.id),
-            }));
-        };
+        const buildPluginsList = (
+          yamlText,
+          disableSet,
+          { preserveExistingDisabled = true, origDisabledIds = null } = {},
+        ) =>
+          buildUiPluginList(yamlText, bundlePlugins, disableSet, {
+            preserveExistingDisabled,
+            origDisabledIds,
+          });
         let savedBackupPath = '';
         const ui = await startRecoveryUiServer({
-          lang: opts.lang,
+          lang: crashLang,
+          dshHome: target.dshHome,
           sourceLabel: source.sourceLabel,
           usedBackup: source.usedBackup,
           errorExcerpt:
             crashLogText ||
-            (crash.reason === 'sanitized_reset'
-              ? 'Profile cordis.patch.yml was reset to [] after crash; rescue source ready.'
-              : 'DSH host crash detected by parallel watchdog.'),
+            (crashLang === 'en'
+              ? crash.reason === 'sanitized_reset'
+                ? 'Settings were reset after a crash; a backup was found.'
+                : 'DSH stopped unexpectedly.'
+              : crash.reason === 'sanitized_reset'
+                ? '检测到配置在崩溃后被重置，已自动找到备份。'
+                : '检测到应用意外停止。'),
           openBrowser: true,
           onAutoBisect: async ({ onStep }) => {
             const preflight = runPreflight(source.yaml || '', crashLogText, {
@@ -2177,7 +2228,7 @@ export async function main(argv = process.argv.slice(2)) {
                     errorLog: crashLogText,
                     probeDiagnostics: bisectRes.probeDiagnostics || '',
                     sourceLabel: source.sourceLabel,
-                    lang: opts.lang,
+                    lang: crashLang,
                   }),
                 };
               }
@@ -2201,7 +2252,7 @@ export async function main(argv = process.argv.slice(2)) {
                     errorLog: crashLogText,
                     probeDiagnostics: bisectRes.probeDiagnostics || '',
                     sourceLabel: source.sourceLabel,
-                    lang: opts.lang,
+                    lang: crashLang,
                   }),
                   backupPath: '',
                 };
@@ -2227,7 +2278,7 @@ export async function main(argv = process.argv.slice(2)) {
                     history: bisectRes.history,
                     errorLog: crashLogText,
                     sourceLabel: source.sourceLabel,
-                    lang: opts.lang,
+                    lang: crashLang,
                   }),
                   backupPath: '',
                 };
@@ -2250,7 +2301,7 @@ export async function main(argv = process.argv.slice(2)) {
                   errorLog: crashLogText,
                   probeDiagnostics: bisectRes.probeDiagnostics || '',
                   sourceLabel: source.sourceLabel,
-                  lang: opts.lang,
+                  lang: crashLang,
                 }),
                 backupPath: '',
               };
@@ -2285,7 +2336,7 @@ export async function main(argv = process.argv.slice(2)) {
                   history: [{ step: 1, verdict: 'crash_log_signature' }],
                   errorLog: crashLogText,
                   sourceLabel: source.sourceLabel,
-                  lang: opts.lang,
+                  lang: crashLang,
                 }),
                 backupPath: '',
               };
@@ -2308,13 +2359,18 @@ export async function main(argv = process.argv.slice(2)) {
                 history: [],
                 errorLog: crashLogText,
                 sourceLabel: source.sourceLabel,
-                lang: opts.lang,
+                lang: crashLang,
               }),
               backupPath: '',
             };
           },
           onApplySelection: async ({ disabledIds, enabledIds }) => {
             try {
+              const origDisabledIds = new Set(
+                buildPluginsList(source.yaml, new Set(), { preserveExistingDisabled: true })
+                  .filter((p) => p.originallyDisabled)
+                  .map((p) => p.id),
+              );
               const updatedYaml = setDisabledPluginsInYaml(source.yaml || '', disabledIds, {
                 enableIds: enabledIds,
                 appendOverrides: true,
@@ -2324,7 +2380,10 @@ export async function main(argv = process.argv.slice(2)) {
                 savedBackupPath = createTimestampedBackup(target.patchPath) || '';
               }
               fs.writeFileSync(target.patchPath, updatedYaml, 'utf8');
-              const plugins = buildPluginsList(source.yaml, new Set(disabledIds));
+              const plugins = buildPluginsList(updatedYaml, new Set(disabledIds), {
+                preserveExistingDisabled: false,
+                origDisabledIds,
+              });
               return {
                 plugins,
                 preservedCount: plugins.filter((p) => p.protected || !p.disabled).length,
@@ -2391,7 +2450,7 @@ export async function main(argv = process.argv.slice(2)) {
       profile: target.profile,
       outDir: opts.outDir,
       launchCmd: opts.launchCmd || (opts.cmdArgs.length ? opts.cmdArgs.join(' ') : ''),
-      lang: opts.lang,
+      lang: rawLangOpt,
       openBrowser: true,
     });
     process.stdout.write(

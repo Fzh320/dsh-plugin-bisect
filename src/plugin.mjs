@@ -67,7 +67,7 @@ export function createPluginActions(config = {}) {
     cliPath: config.cliPath || DEFAULT_CLI_PATH,
     useDirectCli: config.useDirectCli !== false,
     useUi: config.useUi !== false,
-    lang: config.lang || 'zh',
+    lang: config.lang || 'auto',
   };
   const targetPid = Number.isInteger(config.watchTargetPid) ? config.watchTargetPid : process.pid;
 
