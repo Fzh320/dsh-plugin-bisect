@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const LAUNCHER_MARKER = 'dsh-plugin-bisect-launcher';
+export const AUTOSTART_MARKER = 'dsh-plugin-bisect-autostart';
 const DEFAULT_CLI_PATH = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '..',
@@ -401,3 +402,168 @@ export function removeGuardLauncher(options = {}) {
     filePath: targetPath,
   };
 }
+
+export function detectAutoStartDir({
+  platform = process.platform,
+  homeDir = os.homedir(),
+  env = process.env,
+} = {}) {
+  if (platform === 'win32') {
+    const appData = env.APPDATA || path.win32.join(homeDir, 'AppData', 'Roaming');
+    return path.win32.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
+  }
+  if (platform === 'darwin') {
+    return path.posix.join(homeDir, 'Library', 'LaunchAgents');
+  }
+  const xdgConfig = env.XDG_CONFIG_HOME || path.posix.join(homeDir, '.config');
+  return path.posix.join(xdgConfig, 'autostart');
+}
+
+export function buildAutoStartSpec({
+  platform = process.platform,
+  autoStartDir,
+  dshHome,
+  profile = 'web',
+  nodeBin = process.execPath || 'node',
+  cliPath = DEFAULT_CLI_PATH,
+  lang = 'auto',
+} = {}) {
+  const dir = autoStartDir || detectAutoStartDir({ platform });
+  const args = ['--watch-daemon'];
+  if (dshHome) args.push('--dsh-home', dshHome);
+  if (profile) args.push('--profile', profile);
+  if (lang === 'en' || lang === 'zh') args.push('--lang', lang);
+
+  if (platform === 'win32') {
+    const fileName = 'DSH Guard Autostart.cmd';
+    const cmdLine = [escapeCmdArg(nodeBin), escapeCmdArg(cliPath), ...args.map(escapeCmdArg)].join(' ');
+    const lines = [
+      '@echo off',
+      `rem ${AUTOSTART_MARKER}`,
+      'set ELECTRON_RUN_AS_NODE=1',
+      `start "" /b /min ${cmdLine}`,
+      '',
+    ];
+    return {
+      platform: 'win32',
+      fileName,
+      filePath: joinDirAndFile(dir, fileName),
+      executable: false,
+      contents: lines.join('\r\n'),
+      marker: AUTOSTART_MARKER,
+    };
+  }
+
+  if (platform === 'darwin') {
+    const fileName = 'com.dsh-plugin-bisect.guard.plist';
+    const plistArgs = [nodeBin, cliPath, ...args]
+      .map((a) => `    <string>${String(a).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</string>`)
+      .join('\n');
+    const contents = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      `<!-- ${AUTOSTART_MARKER} -->`,
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+      '<plist version="1.0">',
+      '<dict>',
+      '  <key>Label</key><string>com.dsh-plugin-bisect.guard</string>',
+      '  <key>ProgramArguments</key>',
+      '  <array>',
+      plistArgs,
+      '  </array>',
+      '  <key>EnvironmentVariables</key>',
+      '  <dict><key>ELECTRON_RUN_AS_NODE</key><string>1</string></dict>',
+      '  <key>RunAtLoad</key><true/>',
+      '</dict>',
+      '</plist>',
+      '',
+    ].join('\n');
+    return {
+      platform: 'darwin',
+      fileName,
+      filePath: joinDirAndFile(dir, fileName),
+      executable: false,
+      contents,
+      marker: AUTOSTART_MARKER,
+    };
+  }
+
+  const fileName = 'dsh-guard-autostart.desktop';
+  const execParts = [escapeDesktopExecArg(nodeBin), escapeDesktopExecArg(cliPath), ...args.map(escapeDesktopExecArg)];
+  const lines = [
+    '[Desktop Entry]',
+    'Type=Application',
+    'Version=1.0',
+    'Name=DSH Crash Guard',
+    `Exec=env ELECTRON_RUN_AS_NODE=1 ${execParts.join(' ')}`,
+    'Hidden=false',
+    'NoDisplay=true',
+    'X-GNOME-Autostart-enabled=true',
+    `X-Created-By=${AUTOSTART_MARKER}`,
+    '',
+  ];
+  return {
+    platform: 'linux',
+    fileName,
+    filePath: joinDirAndFile(dir, fileName),
+    executable: false,
+    contents: lines.join('\n'),
+    marker: AUTOSTART_MARKER,
+  };
+}
+
+function isMarkedAutoStartFile(filePath) {
+  if (!fs.existsSync(filePath)) return false;
+  try {
+    return fs.readFileSync(filePath, 'utf8').includes(AUTOSTART_MARKER);
+  } catch {
+    return false;
+  }
+}
+
+export function getAutoStartStatus(options = {}) {
+  const spec = buildAutoStartSpec(options);
+  const exists = fs.existsSync(spec.filePath);
+  const managedByBisect = exists ? isMarkedAutoStartFile(spec.filePath) : false;
+  return {
+    platform: spec.platform,
+    fileName: spec.fileName,
+    filePath: spec.filePath,
+    exists,
+    managedByBisect,
+    enabled: Boolean(exists && managedByBisect),
+  };
+}
+
+export function enableAutoStart(options = {}) {
+  const spec = buildAutoStartSpec(options);
+  const dir = path.dirname(spec.filePath);
+  if (fs.existsSync(spec.filePath) && !isMarkedAutoStartFile(spec.filePath)) {
+    return {
+      enabled: false,
+      reason: 'unmanaged_file_exists',
+      filePath: spec.filePath,
+    };
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(spec.filePath, spec.contents, 'utf8');
+  return {
+    enabled: true,
+    filePath: spec.filePath,
+    fileName: spec.fileName,
+    platform: spec.platform,
+  };
+}
+
+export function disableAutoStart(options = {}) {
+  const spec = buildAutoStartSpec(options);
+  const targetPath = options.filePath || spec.filePath;
+  if (!fs.existsSync(targetPath)) {
+    return { disabled: true, removed: false, reason: 'not_found', filePath: targetPath };
+  }
+  if (!isMarkedAutoStartFile(targetPath)) {
+    return { disabled: false, removed: false, reason: 'unmanaged_file', filePath: targetPath };
+  }
+  fs.unlinkSync(targetPath);
+  return { disabled: true, removed: true, filePath: targetPath };
+}
+

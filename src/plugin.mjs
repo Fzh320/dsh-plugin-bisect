@@ -12,16 +12,22 @@ import {
 import {
   createGuardLauncher,
   detectDshLaunchCandidates,
+  disableAutoStart,
+  enableAutoStart,
+  getAutoStartStatus,
   getGuardLauncherStatus,
   removeGuardLauncher,
 } from './launcher.mjs';
 import { isSelfBisectPlugin, mergeProfilePlugins, parseCordisPatch } from './patch-parser.mjs';
 import {
+  ackFirstRunNotice,
   getWatchdogStatus,
+  initializeFirstRunDefaults,
   readGuardConfig,
   recordWatchdogError,
   setGuardEnabled,
   spawnWatchdogSidecar,
+  writeGuardConfig,
 } from './watchdog.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -74,6 +80,52 @@ export function createPluginActions(config = {}) {
   const actions = {
     getGuardState() {
       return getWatchdogStatus(target.dshHome);
+    },
+
+    ackNotice() {
+      ackFirstRunNotice(target.dshHome);
+      return getWatchdogStatus(target.dshHome);
+    },
+
+    setAutoStart(enabled) {
+      const nextAuto = Boolean(enabled);
+      const allowOsWrite = Boolean(config.autoStartDir) || !process.env.NODE_TEST_CONTEXT;
+      if (allowOsWrite) {
+        if (nextAuto) {
+          enableAutoStart({
+            platform: baseLauncherOptions.platform,
+            ...(config.autoStartDir ? { autoStartDir: config.autoStartDir } : {}),
+            dshHome: target.dshHome,
+            profile: target.profile,
+            cliPath: baseLauncherOptions.cliPath,
+            lang: baseLauncherOptions.lang,
+          });
+        } else {
+          disableAutoStart({
+            platform: baseLauncherOptions.platform,
+            ...(config.autoStartDir ? { autoStartDir: config.autoStartDir } : {}),
+            dshHome: target.dshHome,
+            profile: target.profile,
+            cliPath: baseLauncherOptions.cliPath,
+          });
+        }
+      }
+      writeGuardConfig(target.dshHome, { autoStart: nextAuto });
+      return getWatchdogStatus(target.dshHome);
+    },
+
+    ensureFirstRunInitialized() {
+      if (config.autoEnableOnFirstRun === false) {
+        return { initialized: false, cfg: readGuardConfig(target.dshHome), autoStartResult: null };
+      }
+      const allowOsAutoStart = Boolean(config.autoStartDir) || !process.env.NODE_TEST_CONTEXT;
+      return initializeFirstRunDefaults(target.dshHome, {
+        profile: target.profile,
+        lang: baseLauncherOptions.lang,
+        autoStartDir: config.autoStartDir || '',
+        cliPath: baseLauncherOptions.cliPath,
+        allowOsAutoStart,
+      });
     },
 
     toggleGuard(enabled) {
@@ -170,11 +222,23 @@ export function createPluginActions(config = {}) {
         dshHome: target.dshHome,
         profile: target.profile,
         outDir: baseLauncherOptions.outDir,
+        autoStartDir: config.autoStartDir || '',
         launchCmd: typeof baseLauncherOptions.launchCmd === 'string' ? baseLauncherOptions.launchCmd : '',
         lang: baseLauncherOptions.lang,
         platform: baseLauncherOptions.platform,
         openBrowser: overrides.openBrowser ?? true,
         ...overrides,
+      });
+    },
+
+    getAutoStartStatus() {
+      return getAutoStartStatus({
+        platform: baseLauncherOptions.platform,
+        ...(config.autoStartDir ? { autoStartDir: config.autoStartDir } : {}),
+        dshHome: target.dshHome,
+        profile: target.profile,
+        cliPath: baseLauncherOptions.cliPath,
+        lang: baseLauncherOptions.lang,
       });
     },
 
@@ -196,13 +260,20 @@ export function createPluginActions(config = {}) {
 
 /**
  * Cordis / DSH plugin entry point.
- * Registers HTTP routes for the bottom-left Guard toggle button, starts the detached
- * parallel watchdog if enabled, and exposes guard actions on the Cordis context.
+ * Initializes first-run defaults (Guard + Auto-Start), registers HTTP routes
+ * for the bottom-left Guard toggle button, starts the detached parallel watchdog,
+ * and exposes guard actions on the Cordis context.
  */
 export function apply(ctx, config = {}) {
   const actions = createPluginActions(config);
   if (ctx && typeof ctx.provide === 'function') {
     ctx.provide('dshPluginBisect', actions);
+  }
+
+  try {
+    actions.ensureFirstRunInitialized();
+  } catch {
+    // non-fatal
   }
 
   // Start session-bound parallel watchdog automatically if Guard switch is ON
@@ -250,6 +321,32 @@ export function apply(ctx, config = {}) {
       const next =
         typeof body?.enabled === 'boolean' ? actions.toggleGuard(body.enabled) : actions.toggleGuard();
       return jsonResponse(next);
+    },
+  });
+
+  mountRoute({
+    path: '/api/dsh-bisect.ack-notice',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async () => jsonResponse(actions.ackNotice()),
+  });
+
+  let activeSetupUi = null;
+  mountRoute({
+    path: '/api/dsh-bisect.open-setup',
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async () => {
+      actions.ackNotice();
+      if (activeSetupUi) {
+        await activeSetupUi.close().catch(() => {});
+        activeSetupUi = null;
+      }
+      activeSetupUi = await actions.openSetupUi({ openBrowser: config.openBrowser ?? true });
+      activeSetupUi.waitForClose().finally(() => {
+        activeSetupUi = null;
+      });
+      return jsonResponse({ ok: true, url: activeSetupUi.url });
     },
   });
 

@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import zlib from 'node:zlib';
 import { resolveUserLanguage } from './watchdog.mjs';
 
-export const APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#0f172a"/><path d="M16 5.5L24.5 9.2V15.8C24.5 21 20.9 25.4 16 26.8C11.1 25.4 7.5 21 7.5 15.8V9.2L16 5.5Z" fill="#2563eb"/><path d="M12.2 16.2L14.8 18.8L20.1 13.4" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+export const APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="shieldBg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient></defs><rect x="1" y="1" width="30" height="30" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1"/><path d="M16 5.2L25 8.9V15.8C25 21.3 21.2 25.8 16 27.2C10.8 25.8 7 21.3 7 15.8V8.9L16 5.2Z" fill="url(#shieldBg)"/><path d="M11.6 16.2L14.6 19.2L20.6 12.9" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 function crc32(buf) {
   let c = 0xffffffff;
@@ -39,68 +39,97 @@ function pointToSegDist(px, py, x1, y1, x2, y2) {
 }
 
 function isInsideShield(x, y) {
-  if (y < 5.5 || y > 26.8 || x < 7.5 || x > 24.5) return false;
+  if (y < 5.2 || y > 27.2 || x < 7.0 || x > 25.0) return false;
   const dx = Math.abs(x - 16);
-  if (y < 9.2) {
-    const maxDx = ((y - 5.5) / 3.7) * 8.5;
+  if (y < 8.9) {
+    const maxDx = ((y - 5.2) / 3.7) * 9.0;
     return dx <= maxDx;
   }
-  if (y <= 15.8) return dx <= 8.5;
-  const normY = (y - 15.8) / 11.0;
-  const maxDx = 8.5 * Math.sqrt(Math.max(0, 1 - normY * normY));
+  if (y <= 15.8) return dx <= 9.0;
+  const normY = (y - 15.8) / 11.4;
+  const maxDx = 9.0 * Math.sqrt(Math.max(0, 1 - normY * normY));
   return dx <= maxDx;
 }
 
-function buildAppIconPngBuffer() {
-  const size = 32;
-  const raw = Buffer.alloc(size * (1 + size * 4));
-  for (let y = 0; y < size; y += 1) {
-    const rowOff = y * (1 + size * 4);
+function sampleIconPixel(px, py) {
+  const clampedX = Math.max(8.5, Math.min(23.5, px));
+  const clampedY = Math.max(8.5, Math.min(23.5, py));
+  const cornerDist = Math.hypot(px - clampedX, py - clampedY);
+  if (cornerDist > 7.5) {
+    return [0, 0, 0, 0];
+  }
+  let r = 15;
+  let g = 23;
+  let b = 42;
+  if (cornerDist > 6.5) {
+    r = 51;
+    g = 65;
+    b = 85;
+  }
+  if (isInsideShield(px, py)) {
+    const t = Math.max(0, Math.min(1, (py - 5.2) / 22.0));
+    r = Math.round(59 + (29 - 59) * t);
+    g = Math.round(130 + (78 - 130) * t);
+    b = Math.round(246 + (216 - 246) * t);
+  }
+  const checkDist = Math.min(
+    pointToSegDist(px, py, 11.6, 16.2, 14.6, 19.2),
+    pointToSegDist(px, py, 14.6, 19.2, 20.6, 12.9),
+  );
+  if (checkDist <= 1.35) {
+    r = 255;
+    g = 255;
+    b = 255;
+  }
+  return [r, g, b, 255];
+}
+
+export function buildAppIconPngBuffer(size = 128) {
+  const dim = Math.max(16, Math.min(256, Math.round(Number(size) || 128)));
+  const raw = Buffer.alloc(dim * (1 + dim * 4));
+  const ss = 4;
+  const invSamples = 1 / (ss * ss);
+  for (let y = 0; y < dim; y += 1) {
+    const rowOff = y * (1 + dim * 4);
     raw[rowOff] = 0;
-    for (let x = 0; x < size; x += 1) {
-      const px = x + 0.5;
-      const py = y + 0.5;
-      // Rounded outer badge (r = 8)
-      const cx = Math.max(8, Math.min(24, px));
-      const cy = Math.max(8, Math.min(24, py));
-      const cornerDist = Math.hypot(px - cx, py - cy);
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      let a = 0;
-      if (cornerDist <= 8.2) {
-        a = cornerDist <= 7.4 ? 255 : Math.round(Math.max(0, Math.min(1, (8.2 - cornerDist) / 0.8)) * 255);
-        r = 15;
-        g = 23;
-        b = 42;
-        if (isInsideShield(px, py)) {
-          r = 37;
-          g = 99;
-          b = 235;
-        }
-        const checkDist = Math.min(
-          pointToSegDist(px, py, 12.2, 16.2, 14.8, 18.8),
-          pointToSegDist(px, py, 14.8, 18.8, 20.1, 13.4),
-        );
-        if (checkDist <= 1.55) {
-          const blend = checkDist <= 0.9 ? 1 : Math.max(0, Math.min(1, (1.55 - checkDist) / 0.65));
-          r = Math.round(r + (255 - r) * blend);
-          g = Math.round(g + (255 - g) * blend);
-          b = Math.round(b + (255 - b) * blend);
+    for (let x = 0; x < dim; x += 1) {
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let sumA = 0;
+      for (let sy = 0; sy < ss; sy += 1) {
+        const py = ((y + (sy + 0.5) / ss) / dim) * 32;
+        for (let sx = 0; sx < ss; sx += 1) {
+          const px = ((x + (sx + 0.5) / ss) / dim) * 32;
+          const [sr, sg, sb, sa] = sampleIconPixel(px, py);
+          if (sa > 0) {
+            sumR += sr;
+            sumG += sg;
+            sumB += sb;
+            sumA += sa;
+          }
         }
       }
       const p = rowOff + 1 + x * 4;
-      raw[p] = r;
-      raw[p + 1] = g;
-      raw[p + 2] = b;
-      raw[p + 3] = a;
+      if (sumA === 0) {
+        raw[p] = 0;
+        raw[p + 1] = 0;
+        raw[p + 2] = 0;
+        raw[p + 3] = 0;
+      } else {
+        const weight = sumA / 255;
+        raw[p] = Math.round(sumR / weight);
+        raw[p + 1] = Math.round(sumG / weight);
+        raw[p + 2] = Math.round(sumB / weight);
+        raw[p + 3] = Math.round(sumA * invSamples);
+      }
     }
   }
   const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(size, 0);
-  ihdr.writeUInt32BE(size, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
+  ihdr.writeUInt32BE(dim, 0);
+  ihdr.writeUInt32BE(dim, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
   const idat = zlib.deflateSync(raw);
   return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
@@ -110,22 +139,36 @@ function buildAppIconPngBuffer() {
   ]);
 }
 
-const APP_ICON_PNG = buildAppIconPngBuffer();
+const APP_ICON_PNG_32 = buildAppIconPngBuffer(32);
+const APP_ICON_PNG_64 = buildAppIconPngBuffer(64);
+const APP_ICON_PNG_128 = buildAppIconPngBuffer(128);
 const APP_ICON_ICO = (() => {
-  const header = Buffer.from([0, 0, 1, 0, 1, 0]);
-  const entry = Buffer.alloc(16);
-  entry[0] = 32;
-  entry[1] = 32;
-  entry[4] = 1;
-  entry[6] = 32;
-  entry.writeUInt32LE(APP_ICON_PNG.length, 8);
-  entry.writeUInt32LE(22, 12);
-  return Buffer.concat([header, entry, APP_ICON_PNG]);
+  const frames = [
+    { size: 32, buf: APP_ICON_PNG_32 },
+    { size: 64, buf: APP_ICON_PNG_64 },
+    { size: 128, buf: APP_ICON_PNG_128 },
+  ];
+  const header = Buffer.from([0, 0, 1, 0, frames.length, 0]);
+  const dirTable = Buffer.alloc(frames.length * 16);
+  let offset = header.length + dirTable.length;
+  frames.forEach((frame, idx) => {
+    const pos = idx * 16;
+    const dimByte = frame.size >= 256 ? 0 : frame.size;
+    dirTable[pos] = dimByte;
+    dirTable[pos + 1] = dimByte;
+    dirTable[pos + 4] = 1;
+    dirTable[pos + 6] = 32;
+    dirTable.writeUInt32LE(frame.buf.length, pos + 8);
+    dirTable.writeUInt32LE(offset, pos + 12);
+    offset += frame.buf.length;
+  });
+  return Buffer.concat([header, dirTable, ...frames.map((f) => f.buf)]);
 })();
 
 export const APP_ICON_LINK_TAGS =
   `<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,${encodeURIComponent(APP_ICON_SVG)}" />\n` +
-  `  <link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,${APP_ICON_PNG.toString('base64')}" />\n` +
+  `  <link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,${APP_ICON_PNG_32.toString('base64')}" />\n` +
+  `  <link rel="icon" type="image/png" sizes="128x128" href="data:image/png;base64,${APP_ICON_PNG_128.toString('base64')}" />\n` +
   `  <link rel="shortcut icon" href="/favicon.ico" />`;
 
 export function handleAppIconRequest(req, res, reqPath) {
@@ -137,7 +180,7 @@ export function handleAppIconRequest(req, res, reqPath) {
   }
   if (reqPath === '/favicon.png') {
     res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
-    res.end(APP_ICON_PNG);
+    res.end(APP_ICON_PNG_128);
     return true;
   }
   if (reqPath === '/favicon.ico') {
@@ -172,8 +215,10 @@ export function buildAppWindowSpec(
     existsSync = fs.existsSync,
     env = process.env,
     tempDir = os.tmpdir(),
-    width = 520,
-    height = 390,
+    width = 600,
+    height = 500,
+    x,
+    y,
   } = {},
 ) {
   const safeUrl = String(url || '');
@@ -235,17 +280,23 @@ export function buildAppWindowSpec(
   if (!found) return null;
 
   const userDataDir = path.join(tempDir, 'dsh-bisect-ui-window');
+  const args = [
+    `--app=${safeUrl}`,
+    `--window-size=${width},${height}`,
+  ];
+  if (Number.isInteger(x) && Number.isInteger(y)) {
+    args.push(`--window-position=${x},${y}`);
+  }
+  args.push(
+    '--new-window',
+    `--user-data-dir=${userDataDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+  );
   return {
     browser: found.browser,
     command: found.bin,
-    args: [
-      `--app=${safeUrl}`,
-      `--window-size=${width},${height}`,
-      '--new-window',
-      `--user-data-dir=${userDataDir}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-    ],
+    args,
   };
 }
 
@@ -283,6 +334,7 @@ export function openLocalUrl(
     appWindowSpec,
     windowWidth,
     windowHeight,
+    onSpawnChild,
   } = {},
 ) {
   try {
@@ -308,6 +360,9 @@ export function openLocalUrl(
             stdio: 'ignore',
             windowsHide: false,
           });
+          if (typeof onSpawnChild === 'function') {
+            try { onSpawnChild(appChild); } catch {}
+          }
           if (typeof appChild?.on === 'function') {
             appChild.on('error', () => {
               if (fellBack) return;
@@ -424,17 +479,44 @@ export function renderRecoveryDialogHtml({
       margin: 0;
       padding: 0;
       min-height: 100vh;
-      background: var(--surface);
+      background: var(--canvas);
       color: var(--ink);
       font-family: var(--sans);
       -webkit-font-smoothing: antialiased;
     }
+    body {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+    }
     .dialog {
       width: 100%;
-      min-height: 100vh;
+      flex: 1;
       display: flex;
       flex-direction: column;
       background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--divider);
+      background: var(--surface);
+    }
+    .card-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.01em;
     }
     .kicker {
       font-family: var(--mono);
@@ -444,7 +526,7 @@ export function renderRecoveryDialogHtml({
     }
     .body {
       flex: 1;
-      padding: 16px 20px 14px;
+      padding: 16px 18px 14px;
       background: var(--surface);
     }
     .content-row {
@@ -640,12 +722,12 @@ export function renderRecoveryDialogHtml({
     .plugin-label {
       display: flex;
       align-items: center;
-      gap: 9px;
+      gap: 8px;
       min-width: 0;
       flex: 1;
       cursor: pointer;
     }
-    .plugin-label.locked { cursor: default; opacity: 0.72; }
+    .plugin-label.locked { cursor: default; opacity: 0.78; }
     .plugin-name {
       font-family: var(--mono);
       font-size: 12px;
@@ -653,6 +735,38 @@ export function renderRecoveryDialogHtml({
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      flex-shrink: 0;
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 10.5px;
+      font-weight: 600;
+      line-height: 1.45;
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .tag-culprit {
+      background: var(--crimson-bg);
+      border-color: var(--crimson-border);
+      color: var(--crimson-text);
+    }
+    .tag-core {
+      background: var(--subtle);
+      border-color: var(--border-strong);
+      color: var(--ink-secondary);
+    }
+    .tag-builtin {
+      background: var(--hover);
+      border-color: var(--border);
+      color: var(--ink-muted);
+    }
+    .tag-muted {
+      background: var(--amber-bg);
+      border-color: var(--amber-border);
+      color: var(--amber-text);
     }
     .plugin-status {
       display: inline-flex;
@@ -789,7 +903,11 @@ export function renderRecoveryDialogHtml({
       doneSelectHint: '取消勾选即禁用对应插件；确认无误后点击应用或重启即可。',
       statusRunning: '启用',
       statusDisabled: '已禁用',
-      statusCore: '核心',
+      statusCore: '核心保护',
+      tagCore: '🔒 核心保护 · 不可关闭',
+      tagBuiltin: '系统内置',
+      tagFaulty: '⚠ 出错插件',
+      tagPreDisabled: '原已禁用',
       btnApply: '应用并关闭',
       appliedNotice: '已备份原配置并保存更改。',
       filterPlaceholder: '搜索插件名称或 ID…',
@@ -835,7 +953,11 @@ export function renderRecoveryDialogHtml({
       doneSelectHint: 'Uncheck to disable a plugin, then apply or restart.',
       statusRunning: 'Enabled',
       statusDisabled: 'Disabled',
-      statusCore: 'Core',
+      statusCore: 'Required',
+      tagCore: '🔒 Core · Required',
+      tagBuiltin: 'Built-in',
+      tagFaulty: '⚠ Faulty',
+      tagPreDisabled: 'Pre-disabled',
       btnApply: 'Save & Close',
       appliedNotice: 'Backup saved and changes applied.',
       filterPlaceholder: 'Search plugin…',
@@ -1000,12 +1122,20 @@ export function renderRecoveryDialogHtml({
           if (!hay.includes(q)) continue;
         }
         const isCulprit = culpritSet.has(p.id);
+        const isBuiltin = !isLocked && p.pluginRole === 'builtin';
+        const tagsHtml = [
+          isCulprit ? '<span class="tag tag-culprit">' + esc(t.tagFaulty) + '</span>' : '',
+          isLocked ? '<span class="tag tag-core">' + esc(t.tagCore) + '</span>' : '',
+          isBuiltin ? '<span class="tag tag-builtin">' + esc(t.tagBuiltin) + '</span>' : '',
+          p.originallyDisabled && !isCulprit ? '<span class="tag tag-muted">' + esc(t.tagPreDisabled) + '</span>' : '',
+        ].filter(Boolean).join('');
         const statusLabel = isLocked ? t.statusCore : (isRunning ? t.statusRunning : t.statusDisabled);
         matched.push(
-          '<div class="plugin-row ' + (isCulprit && !isRunning ? 'is-culprit' : '') + '">' +
+          '<div class="plugin-row ' + (isCulprit ? 'is-culprit' : '') + '">' +
             '<label class="plugin-label ' + (isLocked ? 'locked' : '') + '">' +
               '<input type="checkbox" data-pidx="' + idx + '" ' + (isRunning ? 'checked' : '') + ' ' + (isLocked ? 'disabled' : '') + ' />' +
               '<span class="plugin-name">' + esc(p.id || p.name) + '</span>' +
+              tagsHtml +
             '</label>' +
             '<span class="plugin-status ' + (isRunning ? 'status-running' : 'status-disabled') + '">' +
               '<span class="status-dot"></span>' +
@@ -1192,6 +1322,12 @@ export function renderRecoveryDialogHtml({
 
       const hasFooter = Boolean(footerLeft || footerRight);
       el.innerHTML =
+        '<header class="card-header">' +
+          '<div class="card-brand">' +
+            iconSmallStatus(iconKind) +
+            '<span>' + esc(t.winTitle) + '</span>' +
+          '</div>' +
+        '</header>' +
         '<section class="body">' +
           '<div class="content-row">' +
             iconLargeStatus(iconKind) +
@@ -1316,6 +1452,39 @@ export function renderRecoveryDialogHtml({
       });
     }
 
+    function centerWindow() {
+      try {
+        const w = 600;
+        const h = 500;
+        const availW = window.screen?.availWidth || window.screen?.width || 0;
+        const availH = window.screen?.availHeight || window.screen?.height || 0;
+        if (availW > w && availH > h) {
+          const left = (window.screen.availLeft || 0) + Math.round((availW - w) / 2);
+          const top = (window.screen.availTop || 0) + Math.round((availH - h) / 2);
+          window.moveTo(left, top);
+        }
+      } catch {}
+    }
+
+    centerWindow();
+    if (!BOOT.previewMode) {
+      setInterval(async () => {
+        try {
+          const res = await fetch('/api/heartbeat', {
+            method: 'POST',
+            headers: { 'X-Bisect-Token': BOOT.token },
+          });
+          if (res.ok) {
+            const hb = await res.json();
+            if (hb?.autoClosed) {
+              try { window.open('', '_self'); } catch {}
+              try { window.close(); } catch {}
+            }
+          }
+        } catch {}
+      }, 2000);
+    }
+
     render();
   </script>
 </body>
@@ -1360,6 +1529,7 @@ export async function startRecoveryUiServer({
 
   let resolveAction;
   let actionSettled = false;
+  let lastHeartbeatAt = Date.now();
   const actionPromise = new Promise((resolve) => {
     resolveAction = (payload) => {
       if (actionSettled) return;
@@ -1401,6 +1571,7 @@ export async function startRecoveryUiServer({
     }
 
     if (req.method === 'GET' && reqPath === '/') {
+      lastHeartbeatAt = Date.now();
       const pageLang =
         lang === 'zh' || lang === 'en'
           ? lang
@@ -1430,6 +1601,13 @@ export async function startRecoveryUiServer({
     const reqToken = req.headers['x-bisect-token'];
     if (reqToken !== token) {
       sendJson(403, { error: 'invalid_token' });
+      return;
+    }
+
+    lastHeartbeatAt = Date.now();
+
+    if (req.method === 'POST' && reqPath === '/api/heartbeat') {
+      sendJson(200, { ok: true, autoClosed: state.phase === 'auto_closed' });
       return;
     }
 
@@ -1595,17 +1773,27 @@ export async function startRecoveryUiServer({
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const addr = server.address();
   const url = `http://127.0.0.1:${addr.port}/`;
+  const openWindow = () => openLocalUrl(url, { windowWidth: 600, windowHeight: 500 });
 
   if (openBrowser) {
-    openLocalUrl(url);
+    openWindow();
   }
 
   return {
     url,
     token,
     port: addr.port,
+    openWindow,
+    isUiAlive: (maxStaleMs = 7000) => Date.now() - lastHeartbeatAt <= maxStaleMs,
+    isSettled: () => actionSettled,
     getState: () => ({ ...state }),
     waitForAction: () => actionPromise,
+    forceClose: () =>
+      new Promise((resolve) => {
+        state.phase = 'auto_closed';
+        resolveAction({ action: 'auto_closed', state: { ...state } });
+        server.close(() => resolve());
+      }),
     close: () =>
       new Promise((resolve) => {
         resolveAction({ action: 'closed', state: { ...state } });

@@ -7,6 +7,8 @@ window.__ModuleLoader__.load({
 
     const STATUS_ROUTE = '/api/dsh-bisect.status';
     const TOGGLE_ROUTE = '/api/dsh-bisect.toggle';
+    const ACK_NOTICE_ROUTE = '/api/dsh-bisect.ack-notice';
+    const OPEN_SETUP_ROUTE = '/api/dsh-bisect.open-setup';
     const SLOT_NAME = 'sidebar.footer.action';
     const SLOT_KEY = 'dsh-plugin-bisect/guard-switch';
 
@@ -70,6 +72,8 @@ window.__ModuleLoader__.load({
         lastError: '',
         langPreference: 'auto',
         lang: '',
+        firstRunNoticePending: false,
+        noticeDismissed: false,
         unreachable: false,
         loading: true,
         busy: false,
@@ -96,6 +100,7 @@ window.__ModuleLoader__.load({
             lastError: typeof data?.lastError === 'string' ? data.lastError : '',
             langPreference: data?.langPreference || prev.langPreference || 'auto',
             lang: data?.lang === 'zh' || data?.lang === 'en' ? data.lang : prev.lang,
+            firstRunNoticePending: Boolean(data?.firstRunNoticePending),
             unreachable: false,
             loading: false,
           }));
@@ -181,6 +186,7 @@ window.__ModuleLoader__.load({
                     : '',
               langPreference: data?.langPreference || prev.langPreference || 'auto',
               lang: data?.lang === 'zh' || data?.lang === 'en' ? data.lang : prev.lang,
+              firstRunNoticePending: Boolean(data?.firstRunNoticePending),
               unreachable: false,
               loading: false,
               busy: false,
@@ -203,6 +209,24 @@ window.__ModuleLoader__.load({
           }));
         }
       }, [refresh, status.busy, status.enabled, status.loading, status.running, status.unreachable]);
+
+      const onDismissNotice = useCallback(async () => {
+        setStatus((prev) => ({ ...prev, firstRunNoticePending: false, noticeDismissed: true }));
+        try {
+          await fetch(ACK_NOTICE_ROUTE, { method: 'POST' });
+        } catch {
+          // ignore offline error
+        }
+      }, []);
+
+      const onOpenSetup = useCallback(async () => {
+        setStatus((prev) => ({ ...prev, firstRunNoticePending: false, noticeDismissed: true }));
+        try {
+          await fetch(OPEN_SETUP_ROUTE, { method: 'POST' });
+        } catch {
+          // ignore offline error
+        }
+      }, []);
 
       const active = Boolean(status.enabled);
       const isRunning = !status.unreachable && active && Boolean(status.running);
@@ -292,7 +316,7 @@ window.__ModuleLoader__.load({
             ? 'rgba(217, 119, 6, 0.4)'
             : 'rgba(5, 150, 105, 0.35)';
 
-      return h(
+      const mainBtn = h(
         'button',
         {
           type: 'button',
@@ -325,6 +349,87 @@ window.__ModuleLoader__.load({
         },
         h(ShieldGlyph, { state: visualState }),
         h('span', null, label),
+      );
+
+      if (!status.firstRunNoticePending || status.noticeDismissed || status.unreachable) {
+        return mainBtn;
+      }
+
+      const noticeTitle = isEn
+        ? 'Crash Guard & Login Auto-Start Enabled'
+        : '已默认开启防崩与开机自启守护';
+      const noticeDesc = isEn
+        ? 'Crashes will automatically show the recovery tool. You can turn this off anytime in Settings.'
+        : '发生崩溃时会自动弹出修复窗口；如需关闭可随时在设置中关闭。';
+      const btnSettingsLabel = isEn ? 'Settings' : '去设置';
+      const btnGotItLabel = isEn ? 'Got it' : '知道了';
+
+      return h(
+        'div',
+        { style: { position: 'relative', display: 'inline-flex', alignItems: 'center' } },
+        mainBtn,
+        h(
+          'div',
+          {
+            role: 'dialog',
+            style: {
+              position: 'absolute',
+              left: 0,
+              bottom: '36px',
+              width: '248px',
+              padding: '10px 12px',
+              borderRadius: '10px',
+              border: '1px solid rgba(148, 163, 184, 0.35)',
+              background: '#ffffff',
+              color: '#0f172a',
+              boxShadow: '0 10px 28px rgba(15, 23, 42, 0.16)',
+              zIndex: 9999,
+              fontSize: '12px',
+              lineHeight: 1.45,
+            },
+          },
+          h('div', { style: { fontWeight: 600, marginBottom: '4px' } }, noticeTitle),
+          h('div', { style: { color: '#475569', marginBottom: '8px' } }, noticeDesc),
+          h(
+            'div',
+            { style: { display: 'flex', justifyContent: 'flex-end', gap: '6px' } },
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: onOpenSetup,
+                style: {
+                  padding: '4px 8px',
+                  borderRadius: '6px',
+                  border: '1px solid #cbd5e1',
+                  background: '#ffffff',
+                  color: '#334155',
+                  fontSize: '11.5px',
+                  cursor: 'pointer',
+                },
+              },
+              btnSettingsLabel,
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: onDismissNotice,
+                style: {
+                  padding: '4px 9px',
+                  borderRadius: '6px',
+                  border: 'none',
+                  background: '#0f172a',
+                  color: '#ffffff',
+                  fontSize: '11.5px',
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                },
+              },
+              btnGotItLabel,
+            ),
+          ),
+        ),
       );
     }
 

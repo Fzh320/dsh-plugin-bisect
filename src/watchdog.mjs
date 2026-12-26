@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { enableAutoStart } from './launcher.mjs';
 import { parseCordisPatch } from './patch-parser.mjs';
 
 const DEFAULT_CLI_PATH = path.resolve(
@@ -123,22 +124,29 @@ export function resolveUserLanguage({
 
 export function readGuardConfig(dshHome) {
   const filePath = getGuardConfigPath(dshHome);
+  const defaults = {
+    enabled: false,
+    autoStart: false,
+    firstRunInitialized: false,
+    firstRunNoticePending: false,
+    profile: 'web',
+    langPreference: 'auto',
+    watchPid: null,
+    targetPid: null,
+    lastError: '',
+    lastErrorAt: null,
+    updatedAt: null,
+  };
   if (!fs.existsSync(filePath)) {
-    return {
-      enabled: false,
-      profile: 'web',
-      langPreference: 'auto',
-      watchPid: null,
-      targetPid: null,
-      lastError: '',
-      lastErrorAt: null,
-      updatedAt: null,
-    };
+    return defaults;
   }
   try {
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     return {
       enabled: Boolean(raw?.enabled),
+      autoStart: Boolean(raw?.autoStart),
+      firstRunInitialized: Boolean(raw?.firstRunInitialized),
+      firstRunNoticePending: Boolean(raw?.firstRunNoticePending),
       profile: typeof raw?.profile === 'string' && raw.profile ? raw.profile : 'web',
       langPreference: normalizeLangPreference(raw?.langPreference),
       watchPid: Number.isInteger(raw?.watchPid) && raw.watchPid > 0 ? raw.watchPid : null,
@@ -148,16 +156,7 @@ export function readGuardConfig(dshHome) {
       updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : null,
     };
   } catch {
-    return {
-      enabled: false,
-      profile: 'web',
-      langPreference: 'auto',
-      watchPid: null,
-      targetPid: null,
-      lastError: '',
-      lastErrorAt: null,
-      updatedAt: null,
-    };
+    return defaults;
   }
 }
 
@@ -202,6 +201,9 @@ export function getWatchdogStatus(dshHome) {
   const lang = resolveUserLanguage({ dshHome });
   return {
     enabled: cfg.enabled,
+    autoStart: Boolean(cfg.autoStart),
+    firstRunInitialized: Boolean(cfg.firstRunInitialized),
+    firstRunNoticePending: Boolean(cfg.firstRunNoticePending),
     running,
     watchPid: running ? cfg.watchPid : null,
     targetPid: running ? cfg.targetPid : null,
@@ -214,6 +216,80 @@ export function getWatchdogStatus(dshHome) {
     configPath: getGuardConfigPath(dshHome),
     logPath: getWatchdogLogPath(dshHome),
   };
+}
+
+export function initializeFirstRunDefaults(
+  dshHome,
+  {
+    profile = 'web',
+    lang = 'auto',
+    autoStartDir = '',
+    cliPath = DEFAULT_CLI_PATH,
+    enableAutoStartFn = enableAutoStart,
+    allowOsAutoStart = true,
+  } = {},
+) {
+  const prev = readGuardConfig(dshHome);
+  if (prev.firstRunInitialized) {
+    return { initialized: false, cfg: prev, autoStartResult: null };
+  }
+  const cfg = writeGuardConfig(dshHome, {
+    enabled: true,
+    autoStart: true,
+    firstRunInitialized: true,
+    firstRunNoticePending: true,
+    profile: profile || prev.profile || 'web',
+  });
+  let autoStartResult = null;
+  if (allowOsAutoStart) {
+    try {
+      autoStartResult = enableAutoStartFn({
+        dshHome,
+        profile: cfg.profile,
+        cliPath,
+        lang,
+        ...(autoStartDir ? { autoStartDir } : {}),
+      });
+    } catch (err) {
+      appendWatchdogLog(dshHome, `WARN: auto-start registration skipped: ${err?.message || String(err)}`);
+    }
+  }
+  return { initialized: true, cfg, autoStartResult };
+}
+
+export function ackFirstRunNotice(dshHome) {
+  return writeGuardConfig(dshHome, { firstRunNoticePending: false });
+}
+
+export function terminatePidCleanly(
+  pid,
+  { killFn = process.kill, spawnFn = spawn, platform = process.platform } = {},
+) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+    return false;
+  }
+  let signaled = false;
+  try {
+    killFn(pid, 'SIGTERM');
+    signaled = true;
+  } catch {
+    // ignore ESRCH / EPERM
+  }
+  if (platform === 'win32' && killFn === process.kill) {
+    try {
+      const killer = spawnFn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      if (typeof killer?.on === 'function') killer.on('error', () => {});
+      if (typeof killer?.unref === 'function') killer.unref();
+      signaled = true;
+    } catch {
+      // ignore if taskkill is unavailable
+    }
+  }
+  return signaled;
 }
 
 /**
@@ -435,24 +511,29 @@ export async function runWatchdogLoop({
   pollIntervalMs = 800,
   cleanExitGraceMs = 1500,
   maxIterations = Infinity,
+  exitOnCrash = true,
+  daemonMode = false,
   isAlive = isPidAlive,
   sleep = defaultSleep,
   now = () => Date.now(),
   onCrashDetected,
 } = {}) {
-  const startedAt = now();
+  let sessionStartMs = now();
   const profileDir = path.join(dshHome, 'profiles', profile);
   const patchPath = path.join(profileDir, 'cordis.patch.yml');
 
-  const effectiveTargetPid =
-    Number.isInteger(targetPid) && targetPid > 0
-      ? targetPid
-      : (Number.isInteger(process.ppid) && process.ppid > 1 ? process.ppid : 0);
+  let effectiveTargetPid =
+    daemonMode
+      ? 0
+      : Number.isInteger(targetPid) && targetPid > 0
+        ? targetPid
+        : (Number.isInteger(process.ppid) && process.ppid > 1 ? process.ppid : 0);
 
-  const initialCrashMap = new Map(
+  const handledCrashMap = new Map(
     listHostCrashLogFiles({ dshHome, cmdArgs }).map((f) => [f.filePath, f.mtimeMs]),
   );
-  const initialHadPlugins = (() => {
+  const handledBackups = new Set();
+  const checkHasActivePlugins = () => {
     if (!fs.existsSync(patchPath)) return false;
     try {
       const parsed = parseCordisPatch(fs.readFileSync(patchPath, 'utf8'));
@@ -460,35 +541,54 @@ export async function runWatchdogLoop({
     } catch {
       return false;
     }
-  })();
+  };
+  let sessionHadPlugins = checkHasActivePlugins();
+
+  const markCrashHandled = (crash) => {
+    if (!crash) return;
+    if (crash.crashLogPath) {
+      try {
+        const stat = fs.statSync(crash.crashLogPath);
+        handledCrashMap.set(crash.crashLogPath, stat.mtimeMs);
+      } catch {
+        handledCrashMap.set(crash.crashLogPath, now());
+      }
+    }
+    if (crash.backupPath) {
+      handledBackups.add(crash.backupPath);
+    }
+  };
 
   const detectCrashSignals = () => {
     const logs = listHostCrashLogFiles({ dshHome, cmdArgs });
     for (const item of logs) {
-      const prevMtime = initialCrashMap.get(item.filePath);
+      const prevMtime = handledCrashMap.get(item.filePath);
       if (prevMtime === undefined || item.mtimeMs > prevMtime) {
-        if (item.mtimeMs >= startedAt - 2000) {
+        if (item.mtimeMs >= sessionStartMs - 2000) {
           return {
             crashed: true,
             reason: 'host_crash_log',
             crashLogPath: item.filePath,
+            crashMtimeMs: item.mtimeMs,
             usedBackup: false,
+            targetPid: effectiveTargetPid,
           };
         }
       }
     }
 
-    if (initialHadPlugins && fs.existsSync(patchPath)) {
+    if ((sessionHadPlugins || daemonMode) && fs.existsSync(patchPath)) {
       try {
         const parsed = parseCordisPatch(fs.readFileSync(patchPath, 'utf8'));
-        const recentBak = hasRecentBackup(profileDir, startedAt);
-        if (parsed.isSanitizedEmpty && recentBak) {
+        const recentBak = hasRecentBackup(profileDir, sessionStartMs);
+        if (parsed.isSanitizedEmpty && recentBak && !handledBackups.has(recentBak.fullPath)) {
           return {
             crashed: true,
             reason: 'sanitized_reset',
             crashLogPath: '',
             usedBackup: true,
             backupPath: recentBak.fullPath,
+            targetPid: effectiveTargetPid,
           };
         }
       } catch {
@@ -496,6 +596,26 @@ export async function runWatchdogLoop({
       }
     }
     return null;
+  };
+
+  const handleCrash = async (crash) => {
+    let handlerOutcome = null;
+    if (typeof onCrashDetected === 'function') {
+      handlerOutcome = await onCrashDetected(crash, { targetPid: effectiveTargetPid });
+    }
+    markCrashHandled(crash);
+    if (exitOnCrash) {
+      return { exitResult: { ...crash } };
+    }
+    if (handlerOutcome && Number.isInteger(handlerOutcome.nextTargetPid) && handlerOutcome.nextTargetPid > 0) {
+      effectiveTargetPid = handlerOutcome.nextTargetPid;
+      sessionStartMs = now();
+      sessionHadPlugins = checkHasActivePlugins();
+      writeGuardConfig(dshHome, { targetPid: effectiveTargetPid });
+    } else if (handlerOutcome?.action === 'restored' || handlerOutcome?.action === 'applied') {
+      sessionHadPlugins = checkHasActivePlugins();
+    }
+    return { exitResult: null };
   };
 
   let iterations = 0;
@@ -506,29 +626,34 @@ export async function runWatchdogLoop({
       return { reason: 'guard_disabled' };
     }
 
-    // Clean exit if superseded by a newer watchdog process
-    if (cfg.watchPid && cfg.watchPid !== process.pid && isAlive(cfg.watchPid)) {
+    const sessionWatcherAlive = Boolean(cfg.watchPid && cfg.watchPid !== process.pid && isAlive(cfg.watchPid));
+    if (daemonMode) {
+      if (sessionWatcherAlive) {
+        await sleep(pollIntervalMs);
+        continue;
+      }
+    } else if (sessionWatcherAlive) {
       return { reason: 'superseded' };
     }
 
     const crash = detectCrashSignals();
     if (crash) {
-      if (typeof onCrashDetected === 'function') {
-        await onCrashDetected(crash);
-      }
-      return { ...crash };
+      const { exitResult } = await handleCrash(crash);
+      if (exitResult) return exitResult;
+      await sleep(pollIntervalMs);
+      continue;
     }
 
-    if (effectiveTargetPid > 0 && !isAlive(effectiveTargetPid)) {
+    if (!daemonMode && effectiveTargetPid > 0 && !isAlive(effectiveTargetPid)) {
       if (cleanExitGraceMs > 0) {
         await sleep(cleanExitGraceMs);
       }
       const lateCrash = detectCrashSignals();
       if (lateCrash) {
-        if (typeof onCrashDetected === 'function') {
-          await onCrashDetected(lateCrash);
-        }
-        return { ...lateCrash };
+        const { exitResult } = await handleCrash(lateCrash);
+        if (exitResult) return exitResult;
+        await sleep(pollIntervalMs);
+        continue;
       }
       const latestCfg = readGuardConfig(dshHome);
       if (latestCfg.watchPid === process.pid) {
@@ -537,7 +662,7 @@ export async function runWatchdogLoop({
       return { reason: 'clean_exit' };
     }
 
-    if (effectiveTargetPid <= 0) {
+    if (!daemonMode && effectiveTargetPid <= 0) {
       return { reason: 'no_target_pid' };
     }
 

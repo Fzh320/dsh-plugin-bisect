@@ -45,6 +45,23 @@ export function isProtectedCorePlugin(plugin) {
   return CORE_PROTECTED_PATTERNS.some((re) => re.test(id) || re.test(name));
 }
 
+export function getPluginRole(plugin) {
+  if (isProtectedCorePlugin(plugin)) {
+    return 'core';
+  }
+  const id = String(plugin?.id || '');
+  const name = String(plugin?.name || '');
+  const bundlePkg = String(plugin?.bundlePackage || '');
+  if (
+    /^@deepseek-ai\//i.test(name) ||
+    /^@deepseek-ai\//i.test(bundlePkg) ||
+    /^(ui-settings|tool-executor|dsh-|llm-deepseek)/i.test(id)
+  ) {
+    return 'builtin';
+  }
+  return 'third_party';
+}
+
 /**
  * Lightweight, zero-dependency parser for DSH `cordis.patch.yml`.
  * Preserves line numbers and raw text so we can disable specific entries

@@ -1,4 +1,5 @@
 export {
+  getPluginRole,
   isProtectedCorePlugin,
   isSelfBisectPlugin,
   mergeProfilePlugins,
@@ -21,11 +22,17 @@ export {
 } from './bisect-engine.mjs';
 
 export {
+  AUTOSTART_MARKER,
   LAUNCHER_MARKER,
+  buildAutoStartSpec,
   buildGuardLauncherSpec,
   createGuardLauncher,
+  detectAutoStartDir,
   detectDesktopDir,
   detectDshLaunchCandidates,
+  disableAutoStart,
+  enableAutoStart,
+  getAutoStartStatus,
   getGuardLauncherStatus,
   removeGuardLauncher,
 } from './launcher.mjs';
@@ -40,6 +47,8 @@ export {
 } from './anomaly-detector.mjs';
 
 export {
+  APP_ICON_SVG,
+  buildAppIconPngBuffer,
   buildAppWindowSpec,
   openLocalUrl,
   renderRecoveryDialogHtml,
@@ -52,10 +61,12 @@ export {
 } from './setup-ui.mjs';
 
 export {
+  ackFirstRunNotice,
   appendWatchdogLog,
   getGuardConfigPath,
   getWatchdogLogPath,
   getWatchdogStatus,
+  initializeFirstRunDefaults,
   isPidAlive,
   listHostCrashLogFiles,
   normalizeLangPreference,
@@ -66,11 +77,13 @@ export {
   runWatchdogLoop,
   setGuardEnabled,
   spawnWatchdogSidecar,
+  terminatePidCleanly,
   writeGuardConfig,
 } from './watchdog.mjs';
 
 export {
   buildUiPluginList,
+  runCrashRecoveryCycle,
   runDoctor,
   runGuardMode,
 } from './guard-cli.mjs';

@@ -7,6 +7,9 @@ import {
   createGuardLauncher,
   detectDesktopDir,
   detectDshLaunchCandidates,
+  disableAutoStart,
+  enableAutoStart,
+  getAutoStartStatus,
   getGuardLauncherStatus,
   removeGuardLauncher,
 } from './launcher.mjs';
@@ -16,9 +19,11 @@ import {
   openLocalUrl,
 } from './recovery-ui.mjs';
 import {
+  ackFirstRunNotice,
   normalizeLangPreference,
   readGuardConfig,
   resolveUserLanguage,
+  setGuardEnabled,
   writeGuardConfig,
 } from './watchdog.mjs';
 
@@ -124,17 +129,44 @@ export function renderSetupDialogHtml({
       margin: 0;
       padding: 0;
       min-height: 100vh;
-      background: var(--surface);
+      background: var(--canvas);
       color: var(--ink);
       font-family: var(--sans);
       -webkit-font-smoothing: antialiased;
     }
+    body {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+    }
     .panel {
       width: 100%;
-      min-height: 100vh;
+      flex: 1;
       display: flex;
       flex-direction: column;
       background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--divider);
+      background: var(--surface);
+    }
+    .card-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      letter-spacing: -0.01em;
     }
     .kicker {
       font-family: var(--mono);
@@ -142,7 +174,7 @@ export function renderSetupDialogHtml({
       color: var(--ink-muted);
       margin-bottom: 4px;
     }
-    .body { flex: 1; padding: 16px 20px 14px; }
+    .body { flex: 1; padding: 14px 18px 12px; }
     h1 {
       margin: 0;
       font-size: 16.5px;
@@ -256,9 +288,22 @@ export function renderSetupDialogHtml({
       display: flex;
       align-items: center;
       gap: 8px;
-      font-size: 13px;
+      font-size: 12.5px;
       color: var(--ink-secondary);
       cursor: pointer;
+    }
+    .guard-card {
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--subtle);
+      display: grid;
+      gap: 7px;
+    }
+    .guard-hint {
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: var(--ink-muted);
     }
     .feedback {
       margin-top: 14px;
@@ -363,6 +408,9 @@ export function renderSetupDialogHtml({
       cmdLabel: 'DSH 启动命令或程序路径',
       outLabel: '保存位置（默认桌面）',
       uiToggle: '崩溃时弹出修复窗口',
+      guardEnableToggle: '启用并行防崩守护（默认开启，可随时关闭）',
+      autoStartToggle: '开机自动启动后台守护',
+      autoStartHint: '说明：首次安装已默认为您开启防崩守护与开机自启（仅轻量后台监控日志），您随时可在此取消勾选关闭。',
       targetPrefix: '目标路径：',
       btnCreate: '创建 / 更新入口',
       btnRemove: '移除入口',
@@ -389,6 +437,9 @@ export function renderSetupDialogHtml({
       cmdLabel: 'DSH command or executable path',
       outLabel: 'Save folder (defaults to Desktop)',
       uiToggle: 'Show recovery window when a crash happens',
+      guardEnableToggle: 'Enable parallel Crash Guard (on by default, toggle off anytime)',
+      autoStartToggle: 'Start Crash Guard automatically on login',
+      autoStartHint: 'Note: Crash Guard & login auto-start are enabled on first use so crashes are caught automatically. Uncheck anytime to disable.',
       targetPrefix: 'File: ',
       btnCreate: 'Create / Update',
       btnRemove: 'Remove',
@@ -406,6 +457,8 @@ export function renderSetupDialogHtml({
       launchCmd: state.launchCmd || 'dsh web',
       outDir: state.outDir || '',
       useUi: state.useUi !== false,
+      guardEnabled: state.guardEnabled !== false,
+      autoStart: Boolean(state.autoStart),
     };
     let closed = false;
 
@@ -437,8 +490,21 @@ export function renderSetupDialogHtml({
         if (state.langPreference) {
           form.langPreference = state.langPreference;
         }
+        if (typeof state.guardEnabled === 'boolean') {
+          form.guardEnabled = state.guardEnabled;
+        }
+        if (typeof state.autoStart === 'boolean') {
+          form.autoStart = state.autoStart;
+        }
         render();
       }
+    }
+
+    function shieldHeaderSvg() {
+      return '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+        '<path d="M8 1.5L13.5 3.8V7.6C13.5 11.1 11.1 13.8 8 14.8C4.9 13.8 2.5 11.1 2.5 7.6V3.8L8 1.5Z" stroke="#2563eb" stroke-width="1.4" fill="rgba(37,99,235,0.12)"/>' +
+        '<path d="M5.7 8.1L7.3 9.7L10.5 6.4" stroke="#2563eb" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '</svg>';
     }
 
     function render() {
@@ -447,9 +513,14 @@ export function renderSetupDialogHtml({
       const t = curLang === 'en' ? en : zh;
       document.documentElement.lang = curLang === 'en' ? 'en' : 'zh-CN';
       document.title = t.title;
+      const cardHead =
+        '<header class="card-header">' +
+          '<div class="card-brand">' + shieldHeaderSvg() + '<span>' + esc(t.title) + '</span></div>' +
+        '</header>';
 
       if (closed) {
         el.innerHTML =
+          cardHead +
           '<section class="body"><h1>' + esc(t.closedTitle) + '</h1><p class="subhint">' + esc(t.closedSub) + '</p></section>';
         return;
       }
@@ -471,9 +542,9 @@ export function renderSetupDialogHtml({
         : t.notInstalled;
 
       el.innerHTML =
+        cardHead +
         '<section class="body">' +
-          '<h1>' + esc(t.title) + '</h1>' +
-          '<p class="subhint">' + esc(t.subtitle) + '</p>' +
+          '<p class="subhint" style="margin-top:0">' + esc(t.subtitle) + '</p>' +
           '<div class="summary">' +
             '<div><div class="stat-label">' + esc(t.sProfile) + '</div><div class="stat-val">' + esc(doctor.profile || 'web') + '</div></div>' +
             '<div><div class="stat-label">' + esc(t.sPlugins) + '</div><div class="stat-val">' + esc((doctor.activePluginCount ?? 0) + ' ' + t.pluginsUnit + ' / ' + (doctor.latestBackupName || t.noBackup)) + '</div></div>' +
@@ -510,10 +581,21 @@ export function renderSetupDialogHtml({
               '<label for="outDirInput">' + esc(t.outLabel) + '</label>' +
               '<input id="outDirInput" class="input" type="text" value="' + esc(form.outDir) + '" />' +
             '</div>' +
-            '<label class="checkbox-row">' +
-              '<input id="useUiCheck" type="checkbox" ' + (form.useUi ? 'checked' : '') + ' />' +
-              '<span>' + esc(t.uiToggle) + '</span>' +
-            '</label>' +
+            '<div class="guard-card">' +
+              '<label class="checkbox-row">' +
+                '<input id="guardEnabledCheck" type="checkbox" ' + (form.guardEnabled ? 'checked' : '') + ' />' +
+                '<span>' + esc(t.guardEnableToggle) + '</span>' +
+              '</label>' +
+              '<label class="checkbox-row">' +
+                '<input id="autoStartCheck" type="checkbox" ' + (form.autoStart ? 'checked' : '') + ' />' +
+                '<span>' + esc(t.autoStartToggle) + '</span>' +
+              '</label>' +
+              '<label class="checkbox-row">' +
+                '<input id="useUiCheck" type="checkbox" ' + (form.useUi ? 'checked' : '') + ' />' +
+                '<span>' + esc(t.uiToggle) + '</span>' +
+              '</label>' +
+              '<div class="guard-hint">' + esc(t.autoStartHint) + '</div>' +
+            '</div>' +
           '</div>' +
           (feedback ? '<div class="feedback ' + (feedback.ok ? '' : 'err') + '">' + esc(feedback.message) + '</div>' : '') +
           '<div class="preview-box">' +
@@ -535,10 +617,20 @@ export function renderSetupDialogHtml({
 
       const launchInput = document.getElementById('launchCmdInput');
       const outInput = document.getElementById('outDirInput');
+      const guardCheck = document.getElementById('guardEnabledCheck');
+      const autoStartCheck = document.getElementById('autoStartCheck');
       const uiCheck = document.getElementById('useUiCheck');
 
       if (launchInput) launchInput.oninput = (e) => { form.launchCmd = e.target.value; };
       if (outInput) outInput.oninput = (e) => { form.outDir = e.target.value; };
+      if (guardCheck) guardCheck.onchange = (e) => {
+        form.guardEnabled = e.target.checked;
+        callApi('/api/guard-settings', { enabled: form.guardEnabled, autoStart: form.autoStart, platform: form.platform });
+      };
+      if (autoStartCheck) autoStartCheck.onchange = (e) => {
+        form.autoStart = e.target.checked;
+        callApi('/api/guard-settings', { enabled: form.guardEnabled, autoStart: form.autoStart, platform: form.platform });
+      };
       if (uiCheck) uiCheck.onchange = (e) => {
         form.useUi = e.target.checked;
         callApi('/api/preview', form);
@@ -578,6 +670,21 @@ export function renderSetupDialogHtml({
       };
     }
 
+    function centerWindow() {
+      try {
+        const w = 600;
+        const h = 500;
+        const availW = window.screen?.availWidth || window.screen?.width || 0;
+        const availH = window.screen?.availHeight || window.screen?.height || 0;
+        if (availW > w && availH > h) {
+          const left = (window.screen.availLeft || 0) + Math.round((availW - w) / 2);
+          const top = (window.screen.availTop || 0) + Math.round((availH - h) / 2);
+          window.moveTo(left, top);
+        }
+      } catch {}
+    }
+
+    centerWindow();
     render();
   </script>
 </body>
@@ -593,12 +700,13 @@ export async function startSetupUiServer({
   dshHome,
   profile,
   outDir = '',
+  autoStartDir = '',
   launchCmd = '',
   lang = 'auto',
   platform = process.platform,
   openBrowser = true,
   cliPath,
-  version = '0.4.7',
+  version = '0.4.8',
   getDoctorSummary,
   buildLauncherPreview = buildGuardLauncherSpec,
   onRestoreBackup,
@@ -613,11 +721,12 @@ export async function startSetupUiServer({
     candidates[0]?.cmd ||
     'dsh web';
   const defaultOutDir = outDir || detectDesktopDir({ platform: resolvedPlatform, dshHome });
+  const initialGuardCfg = dshHome ? readGuardConfig(dshHome) : null;
   const initialLangPref =
     lang === 'zh' || lang === 'en'
       ? lang
-      : dshHome
-        ? readGuardConfig(dshHome).langPreference
+      : initialGuardCfg
+        ? initialGuardCfg.langPreference
         : 'auto';
 
   const currentPrefs = {
@@ -669,6 +778,15 @@ export async function startSetupUiServer({
           lang: launcherLang,
         })
       : { filePath: launcher.filePath, contents: '' };
+    const guardCfg = dshHome ? readGuardConfig(dshHome) : { enabled: true, autoStart: false };
+    const autoStartStatus = getAutoStartStatus({
+      platform: currentPrefs.platform,
+      ...(autoStartDir ? { autoStartDir } : {}),
+      dshHome,
+      profile: doctor.profile || profile || 'web',
+      cliPath,
+      lang: launcherLang,
+    });
 
     return {
       version,
@@ -678,6 +796,9 @@ export async function startSetupUiServer({
       launchCmd: currentPrefs.launchCmd,
       outDir: currentPrefs.outDir,
       useUi: currentPrefs.useUi,
+      guardEnabled: Boolean(guardCfg.enabled),
+      autoStart: Boolean(guardCfg.autoStart || autoStartStatus.enabled),
+      autoStartStatus,
       candidates,
       doctor: { ...doctor, latestBackupName },
       launcher,
@@ -770,6 +891,55 @@ export async function startSetupUiServer({
         }
       }
       feedback = null;
+      sendJson(200, computeState());
+      return;
+    }
+
+    if (req.method === 'POST' && reqPath === '/api/guard-settings') {
+      const body = await readBody(req);
+      if (body.platform) currentPrefs.platform = normalizePlatform(body.platform);
+      const activeLang = resolveActiveLang();
+      const targetProfile = (getDoctorSummary ? getDoctorSummary().profile : null) || profile || 'web';
+      const allowOsWrite = Boolean(autoStartDir) || !process.env.NODE_TEST_CONTEXT;
+
+      if (dshHome) {
+        if (typeof body.enabled === 'boolean') {
+          setGuardEnabled(dshHome, body.enabled, { profile: targetProfile });
+        }
+        if (typeof body.autoStart === 'boolean') {
+          if (body.autoStart) {
+            if (allowOsWrite) {
+              enableAutoStart({
+                platform: currentPrefs.platform,
+                ...(autoStartDir ? { autoStartDir } : {}),
+                dshHome,
+                profile: targetProfile,
+                cliPath,
+                lang: currentPrefs.langPreference === 'auto' ? 'auto' : activeLang,
+              });
+            }
+          } else if (allowOsWrite) {
+            disableAutoStart({
+              platform: currentPrefs.platform,
+              ...(autoStartDir ? { autoStartDir } : {}),
+              dshHome,
+              profile: targetProfile,
+              cliPath,
+            });
+          }
+          writeGuardConfig(dshHome, { autoStart: body.autoStart });
+        }
+        ackFirstRunNotice(dshHome);
+      }
+
+      const nextState = computeState();
+      feedback = {
+        ok: true,
+        message:
+          activeLang === 'en'
+            ? `Saved: Guard ${nextState.guardEnabled ? 'On' : 'Off'}, Login Auto-Start ${nextState.autoStart ? 'On' : 'Off'}.`
+            : `已保存设置：并行守护${nextState.guardEnabled ? '已开启' : '已关闭'}，开机自启${nextState.autoStart ? '已开启' : '已关闭'}。`,
+      };
       sendJson(200, computeState());
       return;
     }
@@ -915,7 +1085,7 @@ export async function startSetupUiServer({
   const url = `http://127.0.0.1:${addr.port}/`;
 
   if (openBrowser) {
-    openLocalUrl(url, { windowWidth: 560, windowHeight: 420 });
+    openLocalUrl(url, { windowWidth: 600, windowHeight: 500 });
   }
 
   return {

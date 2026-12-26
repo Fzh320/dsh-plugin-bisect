@@ -9,19 +9,26 @@ import { promisify } from 'node:util';
 import vm from 'node:vm';
 import {
   LAUNCHER_MARKER,
+  ackFirstRunNotice,
   answerBad,
   answerGood,
   answerSkip,
   buildAppWindowSpec,
+  buildAutoStartSpec,
   buildGuardLauncherSpec,
   buildIssueReport,
   buildUiPluginList,
   createBisectSession,
   createGuardLauncher,
   detectDshLaunchCandidates,
+  disableAutoStart,
+  enableAutoStart,
   extractErrorHints,
+  getAutoStartStatus,
+  getPluginRole,
   getWatchdogLogPath,
   getWatchdogStatus,
+  initializeFirstRunDefaults,
   inspectProbeResult,
   maxStepsFor,
   mergeProfilePlugins,
@@ -38,6 +45,7 @@ import {
   renderSetupDialogHtml,
   resolveUserLanguage,
   runAutoProbeProcess,
+  runCrashRecoveryCycle,
   runPreflight,
   runWatchdogLoop,
   setDisabledPluginsInYaml,
@@ -46,6 +54,7 @@ import {
   startRecoveryUiServer,
   startSetupUiServer,
   summarizePatchDiff,
+  terminatePidCleanly,
   undoStep,
   writeGuardConfig,
 } from '../src/index.mjs';
@@ -697,7 +706,7 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
   // 1. cordis.patch.yml uses root package specifier so DSH 0.2.2-rc.1 loads dsh.client / client.js
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.4.7');
+  assert.equal(pkgJson.version, '0.4.8');
   assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect'/);
   assert.doesNotMatch(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
@@ -1174,9 +1183,32 @@ test('v0.5.0 unified scheme: watchdog, DSH bottom-left sidebar.footer.action slo
 
     assert.ok(routes.has('/api/dsh-bisect.status'));
     assert.ok(routes.has('/api/dsh-bisect.toggle'));
+    assert.ok(routes.has('/api/dsh-bisect.ack-notice'));
+    assert.ok(routes.has('/api/dsh-bisect.open-setup'));
 
+    // First-run defaults automatically enable Guard & Auto-Start and spawn watchdog once
     const statusBefore = await routes.get('/api/dsh-bisect.status').fetch(new Request('http://127.0.0.1/api/dsh-bisect.status'));
-    assert.equal((await statusBefore.json()).enabled, false);
+    const statusBeforeJson = await statusBefore.json();
+    assert.equal(statusBeforeJson.enabled, true);
+    assert.equal(statusBeforeJson.autoStart, true);
+    assert.equal(statusBeforeJson.firstRunNoticePending, true);
+    assert.equal(statusBeforeJson.running, true);
+    assert.equal(spawnCalls.length, 1);
+
+    const ackRes = await routes.get('/api/dsh-bisect.ack-notice').fetch(
+      new Request('http://127.0.0.1/api/dsh-bisect.ack-notice', { method: 'POST' }),
+    );
+    assert.equal((await ackRes.json()).firstRunNoticePending, false);
+
+    // Toggling Guard off persists disabled state, and re-enabling spawns & deduplicates cleanly
+    await routes.get('/api/dsh-bisect.toggle').fetch(
+      new Request('http://127.0.0.1/api/dsh-bisect.toggle', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: false }),
+      }),
+    );
+    writeGuardConfig(dshHome, { watchPid: null });
+    spawnCalls.length = 0;
 
     const toggledOn = await routes.get('/api/dsh-bisect.toggle').fetch(
       new Request('http://127.0.0.1/api/dsh-bisect.toggle', {
@@ -2252,7 +2284,7 @@ test('v0.4.5 real-crash fixes: multi-line host log hints, app.asar binary discov
           watchTargetPid: process.pid,
           spawnFn: (cmd, args) => {
             spawnCalls.push({ cmd, args });
-            return { pid: process.pid + 1000, unref() {}, on() {} };
+            return { pid: process.pid, unref() {}, on() {} };
           },
         },
       );
@@ -2284,7 +2316,7 @@ test('v0.4.5 window polish: full-bleed app layout, SVG/PNG/ICO window icon, and 
   const setupHtml = renderSetupDialogHtml({
     token: 'tok',
     lang: 'zh',
-    initialState: { version: '0.4.7', launcher: { exists: false } },
+    initialState: { version: '0.4.8', launcher: { exists: false } },
   });
   assert.match(setupHtml, /<link rel="icon" type="image\/svg\+xml"/);
   assert.match(setupHtml, /<link rel="icon" type="image\/png"/);
@@ -2314,13 +2346,21 @@ test('v0.4.5 window polish: full-bleed app layout, SVG/PNG/ICO window icon, and 
     await recServer.close();
   }
 
-  // 3. Compact default 4:3 --app window size + watchdog spawns in os.tmpdir() (never locks DSH install dir)
+  // 3. Centered 600x500 --app window size + watchdog spawns in os.tmpdir() (never locks DSH install dir)
   const spec = buildAppWindowSpec('http://127.0.0.1:41234/', {
     platform: 'win32',
     env: { 'ProgramFiles(x86)': 'C:\\Program Files (x86)' },
     existsSync: (p) => p.includes('msedge.exe'),
   });
-  assert.ok(spec?.args.includes('--window-size=520,390'));
+  assert.ok(spec?.args.includes('--window-size=600,500'));
+  const positionedSpec = buildAppWindowSpec('http://127.0.0.1:41234/', {
+    platform: 'win32',
+    env: { 'ProgramFiles(x86)': 'C:\\Program Files (x86)' },
+    existsSync: (p) => p.includes('msedge.exe'),
+    x: 220,
+    y: 140,
+  });
+  assert.ok(positionedSpec?.args.includes('--window-position=220,140'));
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v045-polish-'));
   try {
@@ -2550,6 +2590,262 @@ test('v0.4.7 fixes: pre-disabled plugin preservation, theme-color 4:3 chrome, au
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('v0.4.8 improvements: role/faulty badges, multi-size HiDPI icons, autostart settings, persistent recovery wake/auto-close, and first-use default-on', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v048-'));
+  try {
+    // 1. Plugin roles (core, builtin, third_party) & Recovery HTML Image 2 card + Image 3 culprit badges + centerWindow
+    assert.equal(getPluginRole({ id: 'core-web', name: '@deepseek-ai/dsh-web-app', protected: true }), 'core');
+    assert.equal(getPluginRole({ id: 'ui-settings', name: '@deepseek-ai/dsh-client-ui-settings', protected: false }), 'builtin');
+    assert.equal(getPluginRole({ id: 'demo-crash-plugin', name: 'demo-crash-plugin', protected: false }), 'third_party');
+
+    const yamlWithRoles = [
+      '- insert:',
+      '    - id: core-web',
+      "      name: '@deepseek-ai/dsh-web-app'",
+      '    - id: ui-settings',
+      "      name: '@deepseek-ai/dsh-client-ui-settings'",
+      '    - id: alt-disabled',
+      "      name: 'alt-disabled'",
+      '      disabled: true',
+      '    - id: demo-crash-plugin',
+      "      name: 'demo-crash-plugin'",
+    ].join('\n');
+    const roleList = buildUiPluginList(yamlWithRoles, [], new Set(['demo-crash-plugin']));
+    const byId = Object.fromEntries(roleList.map((p) => [p.id, p]));
+    assert.equal(byId['core-web'].pluginRole, 'core');
+    assert.equal(byId['ui-settings'].pluginRole, 'builtin');
+    assert.equal(byId['ui-settings'].isBuiltin, true);
+    assert.equal(byId['demo-crash-plugin'].pluginRole, 'third_party');
+    assert.equal(byId['demo-crash-plugin'].disabled, true);
+    assert.equal(byId['demo-crash-plugin'].originallyDisabled, false);
+    assert.equal(byId['alt-disabled'].originallyDisabled, true);
+
+    const recZhHtml = renderRecoveryDialogHtml({ token: 'tok', lang: 'zh', initialState: { phase: 'done', culprit: 'demo-crash-plugin', plugins: roleList } });
+    assert.match(recZhHtml, /\.card-header/);
+    assert.match(recZhHtml, /function centerWindow\(\)/);
+    assert.match(recZhHtml, /api\/heartbeat/);
+    assert.match(recZhHtml, /⚠ 出错插件/);
+    assert.match(recZhHtml, /🔒 核心保护 · 不可关闭/);
+    assert.match(recZhHtml, /系统内置/);
+    assert.match(recZhHtml, /原已禁用/);
+    assert.match(recZhHtml, /is-culprit/);
+
+    // 2. Multi-resolution ICO (32/64/128) & 128x128 HiDPI PNG served by recovery server
+    const recServer = await startRecoveryUiServer({ openBrowser: false, onAutoBisect: async () => ({}) });
+    try {
+      const icoBuf = Buffer.from(await (await fetch(`${recServer.url}favicon.ico`)).arrayBuffer());
+      assert.equal(icoBuf.readUInt16LE(0), 0);
+      assert.equal(icoBuf.readUInt16LE(2), 1);
+      assert.equal(icoBuf.readUInt16LE(4), 3);
+      assert.equal(icoBuf.readUInt8(6), 32);
+      assert.equal(icoBuf.readUInt8(22), 64);
+      assert.equal(icoBuf.readUInt8(38), 128);
+
+      const pngBuf = Buffer.from(await (await fetch(`${recServer.url}favicon.png`)).arrayBuffer());
+      assert.equal(pngBuf.readUInt32BE(16), 128);
+      assert.equal(pngBuf.readUInt32BE(20), 128);
+
+      const hbRes = await fetch(`${recServer.url}api/heartbeat`, { method: 'POST', headers: { 'X-Bisect-Token': recServer.token } });
+      assert.equal(hbRes.status, 200);
+      assert.equal(recServer.isUiAlive(5000), true);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(recServer.isUiAlive(5), false);
+    } finally {
+      await recServer.close();
+    }
+
+    // 3. Auto-Start generation & removal on win32/darwin/linux in isolated temp autoStartDir
+    const dshHome = path.join(tmpRoot, 'dsh');
+    fs.mkdirSync(path.join(dshHome, 'profiles', 'desktop'), { recursive: true });
+    for (const plat of ['win32', 'darwin', 'linux']) {
+      const autoDir = path.join(tmpRoot, `autostart-${plat}`);
+      const spec = buildAutoStartSpec({ platform: plat, autoStartDir: autoDir, dshHome, profile: 'desktop', cliPath: '/app/cli.mjs' });
+      assert.match(spec.contents, /--watch-daemon/);
+      const en = enableAutoStart({ platform: plat, autoStartDir: autoDir, dshHome, profile: 'desktop', cliPath: '/app/cli.mjs' });
+      assert.equal(en.enabled, true);
+      assert.equal(fs.existsSync(en.filePath), true);
+      assert.equal(getAutoStartStatus({ platform: plat, autoStartDir: autoDir, dshHome, profile: 'desktop' }).exists, true);
+      const dis = disableAutoStart({ platform: plat, autoStartDir: autoDir, dshHome, profile: 'desktop' });
+      assert.equal(dis.removed, true);
+      assert.equal(fs.existsSync(en.filePath), false);
+    }
+
+    // 4. First-run initialization enables Guard + Auto-Start + pending notice; Setup UI toggles & persists settings
+    const setupAutoDir = path.join(tmpRoot, 'setup-autostart');
+    const firstInit = initializeFirstRunDefaults(dshHome, {
+      profile: 'desktop',
+      autoStartDir: setupAutoDir,
+      allowOsAutoStart: true,
+    });
+    assert.equal(firstInit.initialized, true);
+    assert.equal(getWatchdogStatus(dshHome).enabled, true);
+    assert.equal(getWatchdogStatus(dshHome).autoStart, true);
+    assert.equal(getWatchdogStatus(dshHome).firstRunNoticePending, true);
+    assert.equal(getAutoStartStatus({ autoStartDir: setupAutoDir, dshHome, profile: 'desktop' }).exists, true);
+
+    const setupSrv = await startSetupUiServer({
+      dshHome,
+      profile: 'desktop',
+      autoStartDir: setupAutoDir,
+      openBrowser: false,
+      version: '0.4.8',
+    });
+    try {
+      const updOff = await (
+        await fetch(`${setupSrv.url}api/guard-settings`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Bisect-Token': setupSrv.token },
+          body: JSON.stringify({ enabled: false, autoStart: false }),
+        })
+      ).json();
+      assert.equal(updOff.guardEnabled, false);
+      assert.equal(updOff.autoStart, false);
+      assert.equal(updOff.autoStartStatus.exists, false);
+      assert.equal(getWatchdogStatus(dshHome).firstRunNoticePending, false);
+
+      const updOn = await (
+        await fetch(`${setupSrv.url}api/guard-settings`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Bisect-Token': setupSrv.token },
+          body: JSON.stringify({ enabled: true, autoStart: true }),
+        })
+      ).json();
+      assert.equal(updOn.guardEnabled, true);
+      assert.equal(updOn.autoStart, true);
+      assert.equal(updOn.autoStartStatus.exists, true);
+    } finally {
+      await setupSrv.close();
+    }
+
+    // 5. client.js renders dismissible first-run popover above bottom-left Guard switch when notice is pending
+    const clientCode = fs.readFileSync(path.resolve(process.cwd(), 'client.js'), 'utf8');
+    let zhLoaded = null;
+    let zhComp = null;
+    const mockReact2 = {
+      createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+      useState: (init) => [
+        {
+          enabled: true,
+          running: true,
+          watchPid: 111,
+          lastError: '',
+          langPreference: 'zh',
+          lang: 'zh',
+          firstRunNoticePending: true,
+          noticeDismissed: false,
+          unreachable: false,
+          loading: false,
+          busy: false,
+        },
+        () => {},
+      ],
+      useEffect: () => {},
+      useCallback: (fn) => fn,
+    };
+    vm.runInNewContext(clientCode, {
+      window: { __ModuleLoader__: { load: (def) => { zhLoaded = def.factory((m) => (m === 'react' ? mockReact2 : {})); } } },
+      navigator: { language: 'zh-CN' },
+      document: { documentElement: { lang: 'zh-CN' }, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+      setInterval,
+      clearInterval,
+    });
+    zhLoaded.apply({
+      slots: {
+        inject: (_n, fn) => fn(),
+        register: (_s, Comp) => { zhComp = Comp; return () => {}; },
+      },
+    });
+    const wrappedTree = zhComp();
+    assert.equal(wrappedTree.type, 'div');
+    const serialized = JSON.stringify(wrappedTree);
+    assert.match(serialized, /已默认开启防崩与开机自启守护/);
+    assert.match(serialized, /去设置/);
+    assert.match(serialized, /知道了/);
+
+    // 6. Persistent runWatchdogLoop (exitOnCrash: false) survives multiple crashes & adopts nextTargetPid
+    const logsDir = path.join(dshHome, 'electron-userdata', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(path.join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml'), yamlWithRoles, 'utf8');
+    setGuardEnabled(dshHome, true, { profile: 'desktop' });
+    const seenTargets = [];
+    let tick = 0;
+    const persistentOutcome = await runWatchdogLoop({
+      dshHome,
+      profile: 'desktop',
+      targetPid: 1001,
+      pollIntervalMs: 5,
+      cleanExitGraceMs: 5,
+      maxIterations: 8,
+      exitOnCrash: false,
+      isAlive: (pid) => pid === 1001 || pid === 2002,
+      sleep: async () => {
+        tick += 1;
+        if (tick === 1) {
+          fs.writeFileSync(path.join(logsDir, 'crash-1-host.log'), 'demo-crash-plugin: crash 1\n', 'utf8');
+        } else if (tick === 3) {
+          fs.writeFileSync(path.join(logsDir, 'crash-2-host.log'), 'demo-crash-plugin: crash 2\n', 'utf8');
+        } else if (tick === 5) {
+          setGuardEnabled(dshHome, false, { profile: 'desktop' });
+        }
+      },
+      onCrashDetected: async (_crash, ctx) => {
+        seenTargets.push(ctx.targetPid);
+        return seenTargets.length === 1 ? { action: 'relaunch', nextTargetPid: 2002 } : { action: 'closed', nextTargetPid: 0 };
+      },
+    });
+    assert.equal(persistentOutcome.reason, 'guard_disabled');
+    assert.deepEqual(seenTargets, [1001, 2002]);
+
+    // 7. runCrashRecoveryCycle suppresses native crash dialog, wakes killed UI, and auto-closes when Guard turns off
+    setGuardEnabled(dshHome, true, { profile: 'desktop' });
+    const terminatedPids = [];
+    let openWindowCount = 0;
+    let forceClosedCount = 0;
+    let uiAliveChecks = 0;
+    const cycleResult = await runCrashRecoveryCycle({
+      target: detectDshProfile({ dshHome, profile: 'desktop' }),
+      crash: { reason: 'host_crash_log', crashLogPath: path.join(logsDir, 'crash-2-host.log') },
+      watchedPid: 3003,
+      explicitLaunchCmd: 'node -e "process.exit(0)"',
+      openBrowser: false,
+      terminatePidFn: (pid) => { terminatedPids.push(pid); return true; },
+      wakeIntervalMs: 15,
+      uiStaleMs: 10,
+      isAlive: (pid) => pid === 3003,
+      startUiFn: async () => {
+        let resolveWait;
+        return {
+          url: 'http://127.0.0.1:49999/',
+          token: 'tok',
+          openWindow: () => { openWindowCount += 1; },
+          isUiAlive: () => {
+            uiAliveChecks += 1;
+            if (uiAliveChecks === 2) {
+              setGuardEnabled(dshHome, false, { profile: 'desktop' });
+            }
+            return uiAliveChecks !== 1;
+          },
+          forceClose: async () => {
+            forceClosedCount += 1;
+            resolveWait({ action: 'auto_closed' });
+          },
+          waitForAction: () => new Promise((resolve) => { resolveWait = resolve; }),
+          close: async () => {},
+        };
+      },
+    });
+    assert.deepEqual(terminatedPids, [3003]);
+    assert.equal(cycleResult.suppressedNativeDialog, true);
+    assert.ok(openWindowCount >= 1);
+    assert.equal(forceClosedCount, 1);
+    assert.equal(cycleResult.action, 'auto_closed');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 
 
 
