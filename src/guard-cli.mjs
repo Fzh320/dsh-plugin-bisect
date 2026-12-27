@@ -10,6 +10,7 @@ import {
   buildIssueReport,
   createBisectSession,
   extractErrorHints,
+  maxStepsFor,
   redactReportText,
   runPreflight,
 } from './bisect-engine.mjs';
@@ -48,10 +49,13 @@ import {
   queryProcessCommandLine,
   readGuardConfig,
   recordWatchdogError,
+  registerWatchdogDaemon,
+  releaseWatchdogDaemon,
   resolveCrashLogDirs,
   resolveUserLanguage,
   runWatchdogLoop,
   setGuardEnabled,
+  spawnWatchdogDaemon,
   terminatePidCleanly,
 } from './watchdog.mjs';
 
@@ -446,22 +450,230 @@ const ISOLATED_ROOT_SKIP = new Set([
   'tmp',
   'bisect-guard.json',
   'bisect-watchdog.log',
+  '.bisect-owner.json',
+  // Large user-state directories are not needed to probe plugin startup.
+  'attachments',
+  'sessions',
+  'storages',
+  'workspace',
+  'backup',
+  'electron-appdata',
+  'electron-localappdata',
+  'tmp-storyboard',
+  'plugin-src',
+  'soul-md',
+  'save-money-log',
+  'token-diet',
+  'budget-guard',
+  'skills',
 ]);
 
+const ISOLATED_ROOT_SKIP_PREFIXES = ['edge-check-profile', 'dsh-bisect-'];
+const ISOLATED_ROOT_JUNCTION_DIRS = new Set([
+  'node_modules',
+  'bundles',
+  'plugins',
+  'electron',
+  'dsh-runtimes',
+  'tools',
+  'vendor',
+  'models',
+]);
+
+function shouldSkipIsolatedEntry(name) {
+  return (
+    ISOLATED_ROOT_SKIP.has(name) ||
+    ISOLATED_ROOT_SKIP_PREFIXES.some((prefix) => name.startsWith(prefix)) ||
+    name.startsWith('cordis.patch.yml.bak-') ||
+    name.endsWith('.bak')
+  );
+}
+
+const ISOLATED_TEMP_NAME_RE = /^dsh-bisect-[A-Za-z0-9]{6}$/;
+const ISOLATED_OWNER_FILE = '.bisect-owner.json';
+let ownProcessStartCache;
+
+function getOwnProcessStart() {
+  if (ownProcessStartCache === undefined) {
+    ownProcessStartCache = getProcessStartTimeMs(process.pid, { platform: process.platform });
+  }
+  return ownProcessStartCache;
+}
+
+function writeIsolatedOwnerLock(dir) {
+  try {
+    fs.writeFileSync(
+      path.join(dir, ISOLATED_OWNER_FILE),
+      JSON.stringify({
+        pid: process.pid,
+        startedAt: Number.isFinite(getOwnProcessStart()) ? getOwnProcessStart() : null,
+        createdAt: Date.now(),
+      }),
+      'utf8',
+    );
+  } catch {
+    // best effort; cleanup stays conservative without a readable lock
+  }
+}
+
+function isIsolatedOwnerActive(dir) {
+  let lock = null;
+  try {
+    lock = JSON.parse(fs.readFileSync(path.join(dir, ISOLATED_OWNER_FILE), 'utf8'));
+  } catch {
+    return false;
+  }
+  const pid = Number(lock?.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!isPidAlive(pid)) return false;
+  const startedAt = Number(lock?.startedAt);
+  if (!Number.isFinite(startedAt)) return true;
+  const actual = getProcessStartTimeMs(pid, { platform: process.platform });
+  if (!Number.isFinite(actual)) return true;
+  return Math.abs(actual - startedAt) <= 3000;
+}
+
+function isSafeIsolatedTempRoot(dir) {
+  try {
+    const resolved = path.resolve(dir);
+    const tmpRoot = path.resolve(os.tmpdir());
+    return path.dirname(resolved) === tmpRoot && ISOLATED_TEMP_NAME_RE.test(path.basename(resolved));
+  } catch {
+    return false;
+  }
+}
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {}
+}
+
+function withRemoveRetry(fn, maxAttempts = 10, delayMs = 80) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return fn();
+    } catch (error) {
+      const code = error?.code;
+      if (!['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(code) || attempt >= maxAttempts - 1) {
+        throw error;
+      }
+      sleepSync(delayMs);
+    }
+  }
+}
+
+function removeIsolatedLinkNoFollow(linkPath) {
+  try {
+    fs.unlinkSync(linkPath);
+    return;
+  } catch (error) {
+    if (!['EPERM', 'EISDIR', 'ENOTDIR', 'EACCES'].includes(error?.code)) throw error;
+  }
+  fs.rmdirSync(linkPath);
+}
+
+function removeIsolatedTreeNoFollow(target) {
+  withRemoveRetry(() => {
+    let stat = null;
+    try {
+      stat = fs.lstatSync(target);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return;
+      throw error;
+    }
+    if (stat.isSymbolicLink()) {
+      removeIsolatedLinkNoFollow(target);
+      return;
+    }
+    if (stat.isDirectory()) {
+      for (const name of fs.readdirSync(target)) {
+        removeIsolatedTreeNoFollow(path.join(target, name));
+      }
+      fs.rmdirSync(target);
+      return;
+    }
+    fs.unlinkSync(target);
+  });
+}
+
+function cleanupIsolatedDshHome(tempHome) {
+  try {
+    if (!isSafeIsolatedTempRoot(tempHome)) {
+      throw new Error(`refusing to clean path outside the isolated temp root: ${tempHome}`);
+    }
+    let rootStat = null;
+    try {
+      rootStat = fs.lstatSync(tempHome);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return true;
+      throw error;
+    }
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+      throw new Error(`refusing to clean non-directory or link: ${tempHome}`);
+    }
+    removeIsolatedTreeNoFollow(tempHome);
+    return true;
+  } catch (error) {
+    try {
+      process.stderr.write(`[dsh-plugin-bisect] failed to remove temporary probe home ${tempHome}: ${error?.message || error}\n`);
+    } catch {
+      // ignore logging failures
+    }
+    return false;
+  }
+}
+
+const ACTIVE_ISOLATED_HOMES = new Set();
+let exitCleanupHooked = false;
+
+function trackIsolatedHome(tempHome) {
+  ACTIVE_ISOLATED_HOMES.add(tempHome);
+  if (!exitCleanupHooked) {
+    exitCleanupHooked = true;
+    process.once('exit', () => {
+      for (const dir of ACTIVE_ISOLATED_HOMES) cleanupIsolatedDshHome(dir);
+    });
+  }
+}
+
+function cleanupStaleIsolatedHomes(maxAgeMs = 2 * 60 * 60 * 1000) {
+  const tmpRoot = os.tmpdir();
+  let entries = [];
+  try {
+    entries = fs.readdirSync(tmpRoot, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - maxAgeMs;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !ISOLATED_TEMP_NAME_RE.test(entry.name)) continue;
+    const dir = path.join(tmpRoot, entry.name);
+    if (ACTIVE_ISOLATED_HOMES.has(dir)) continue;
+    try {
+      if (fs.statSync(dir).mtimeMs > cutoff) continue;
+    } catch {
+      continue;
+    }
+    if (isIsolatedOwnerActive(dir)) continue;
+    cleanupIsolatedDshHome(dir);
+  }
+}
+
 export function createIsolatedDshHome({ sourceDshHome, profile, yaml }) {
+  cleanupStaleIsolatedHomes();
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-'));
+  trackIsolatedHome(tempHome);
+  writeIsolatedOwnerLock(tempHome);
   const targetProfileDir = path.join(tempHome, 'profiles', profile);
+  try {
   fs.mkdirSync(targetProfileDir, { recursive: true });
 
   // Share safe root-level DSH entries (e.g. bundles, plugins, shared configs) without touching the real home
   if (sourceDshHome && fs.existsSync(sourceDshHome)) {
     try {
       for (const entry of fs.readdirSync(sourceDshHome, { withFileTypes: true })) {
-        if (
-          ISOLATED_ROOT_SKIP.has(entry.name) ||
-          entry.name.startsWith('cordis.patch.yml.bak-') ||
-          entry.name.endsWith('.bak')
-        ) {
+        if (shouldSkipIsolatedEntry(entry.name)) {
           continue;
         }
         const srcPath = path.join(sourceDshHome, entry.name);
@@ -474,7 +686,7 @@ export function createIsolatedDshHome({ sourceDshHome, profile, yaml }) {
           continue;
         }
         if (stat.isDirectory()) {
-          if (entry.name === 'node_modules' || entry.name === 'bundles' || entry.name === 'plugins') {
+          if (ISOLATED_ROOT_JUNCTION_DIRS.has(entry.name)) {
             try {
               fs.symlinkSync(
                 srcPath,
@@ -513,12 +725,7 @@ export function createIsolatedDshHome({ sourceDshHome, profile, yaml }) {
       profileEntries = [];
     }
     for (const entry of profileEntries) {
-      if (
-        entry.name === PATCH_FILENAME ||
-        entry.name.startsWith(BAK_PREFIX) ||
-        entry.name.endsWith('.bak') ||
-        ISOLATED_ROOT_SKIP.has(entry.name)
-      ) {
+      if (entry.name === PATCH_FILENAME || shouldSkipIsolatedEntry(entry.name)) {
         continue;
       }
       const srcPath = path.join(sourceProfileDir, entry.name);
@@ -559,14 +766,16 @@ export function createIsolatedDshHome({ sourceDshHome, profile, yaml }) {
   }
 
   fs.writeFileSync(path.join(targetProfileDir, PATCH_FILENAME), yaml, 'utf8');
+  } catch (error) {
+    ACTIVE_ISOLATED_HOMES.delete(tempHome);
+    cleanupIsolatedDshHome(tempHome);
+    throw error;
+  }
   return {
     tempHome,
     cleanup() {
-      try {
-        fs.rmSync(tempHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
-      } catch {
-        // ignore delayed Windows file locks after probe process exits
-      }
+      ACTIVE_ISOLATED_HOMES.delete(tempHome);
+      return cleanupIsolatedDshHome(tempHome);
     },
   };
 }
@@ -724,6 +933,7 @@ export async function runAutoBisect({
   bundlePlugins = [],
   maxCulprits = 8,
   onStep,
+  onProgress,
 }) {
   const preflight = runPreflight(yaml, errorLog, { extraPlugins: bundlePlugins });
   const mergedEntries = mergeProfilePlugins(preflight.parsed.entries, bundlePlugins);
@@ -733,6 +943,22 @@ export async function runAutoBisect({
 
   const emitStep = (stepInfo) => {
     if (onStep) onStep(stepInfo);
+  };
+
+  const stepRunner = async (params = {}) => {
+    const stepNumber = Number.isFinite(Number(params.stepNumber)) ? Number(params.stepNumber) : 1;
+    const explicitMax = Number.isFinite(Number(params.maxSteps)) ? Number(params.maxSteps) : 0;
+    const fallbackMax = typeof maxStepsFor === 'function' ? maxStepsFor(active.length) : stepNumber;
+    if (onProgress) {
+      onProgress({
+        running: true,
+        stepNumber,
+        maxSteps: Math.max(stepNumber, explicitMax || fallbackMax),
+        enabledCount: Array.isArray(params.enabledIds) ? params.enabledIds.length : 0,
+        disabledCount: Array.isArray(params.disabledIds) ? params.disabledIds.length : 0,
+      });
+    }
+    return runner(params);
   };
 
   const makeFoundResult = (culpritEntries, history) => {
@@ -766,11 +992,22 @@ export async function runAutoBisect({
     for (const candidateId of [...confirmedIds]) {
       const trial = kept.filter((id) => id !== candidateId);
       const trialYaml = setDisabledPluginsInYaml(yaml, trial);
-      const trialProbe = await runner({
+      const trialStep = history.length + 1;
+      const trialProbe = await stepRunner({
         yaml: trialYaml,
         disabledIds: trial,
         enabledIds: active.filter((p) => !trial.includes(p.id)).map((p) => p.id),
-        stepNumber: history.length + 1,
+        stepNumber: trialStep,
+        pruneCheck: true,
+      });
+      emitStep({
+        stepNumber: trialStep,
+        maxSteps: Math.max(trialStep, typeof maxStepsFor === 'function' ? maxStepsFor(active.length) : trialStep),
+        enabledCount: Math.max(0, active.length - trial.length),
+        disabledCount: trial.length,
+        ok: trialProbe.ok,
+        reasons: trialProbe.reasons || [],
+        summary: trialProbe.summary || '',
         pruneCheck: true,
       });
       history.push({
@@ -852,7 +1089,7 @@ export async function runAutoBisect({
     // waste probes or drop real suspects from partialCulpritIds.
     if (!knownPassing) {
       const preVerifyStep = history.length + 1;
-      const preProbe = await runner({
+      const preProbe = await stepRunner({
         yaml: setDisabledPluginsInYaml(yaml, dedupedIds),
         disabledIds: dedupedIds,
         enabledIds: active.filter((p) => !dedupedIds.includes(p.id)).map((p) => p.id),
@@ -894,7 +1131,7 @@ export async function runAutoBisect({
       );
     }
     const verifyStep = history.length + 1;
-    const finalProbe = await runner({
+    const finalProbe = await stepRunner({
       yaml: setDisabledPluginsInYaml(yaml, minimalIds),
       disabledIds: minimalIds,
       enabledIds: active.filter((p) => !minimalIds.includes(p.id)).map((p) => p.id),
@@ -936,7 +1173,7 @@ export async function runAutoBisect({
     .filter((id) => testableById.has(id));
   if (directSuspects.length >= 1) {
     const candidateYaml = setDisabledPluginsInYaml(yaml, directSuspects);
-    const probe = await runner({
+    const probe = await stepRunner({
       yaml: candidateYaml,
       disabledIds: directSuspects,
       enabledIds: active.filter((p) => !directSuspects.includes(p.id)).map((p) => p.id),
@@ -975,11 +1212,21 @@ export async function runAutoBisect({
 
   if (session.status === 'done' && session.outcome === 'found' && session.culprit) {
     const candidateIds = [session.culprit.id];
-    const checkProbe = await runner({
+    const checkProbe = await stepRunner({
       yaml: setDisabledPluginsInYaml(yaml, candidateIds),
       disabledIds: candidateIds,
       enabledIds: active.filter((p) => !candidateIds.includes(p.id)).map((p) => p.id),
       stepNumber: 1,
+      verify: true,
+    });
+    emitStep({
+      stepNumber: 1,
+      maxSteps: 1,
+      enabledCount: Math.max(0, active.length - candidateIds.length),
+      disabledCount: candidateIds.length,
+      ok: checkProbe.ok,
+      reasons: checkProbe.reasons || [],
+      summary: checkProbe.summary || '',
       verify: true,
     });
     if (checkProbe.ok) {
@@ -990,7 +1237,7 @@ export async function runAutoBisect({
   } else {
     while (session.status === 'running') {
       const testYaml = setDisabledPluginsInYaml(yaml, session.disabledIds);
-      const probe = await runner({
+      const probe = await stepRunner({
         yaml: testYaml,
         disabledIds: session.disabledIds,
         enabledIds: session.enabledIds,
@@ -1015,11 +1262,22 @@ export async function runAutoBisect({
     if (session.outcome === 'found' && session.culprit) {
       // Verify disabling this single culprit actually fixes startup (catches 2+ broken plugins)
       const singleId = [session.culprit.id];
-      const verifyProbe = await runner({
+      const verifyStep = combinedHistory.length + 1;
+      const verifyProbe = await stepRunner({
         yaml: setDisabledPluginsInYaml(yaml, singleId),
         disabledIds: singleId,
         enabledIds: active.filter((p) => p.id !== session.culprit.id).map((p) => p.id),
-        stepNumber: combinedHistory.length + 1,
+        stepNumber: verifyStep,
+        verify: true,
+      });
+      emitStep({
+        stepNumber: verifyStep,
+        maxSteps: verifyStep,
+        enabledCount: Math.max(0, active.length - singleId.length),
+        disabledCount: singleId.length,
+        ok: verifyProbe.ok,
+        reasons: verifyProbe.reasons || [],
+        summary: verifyProbe.summary || '',
         verify: true,
       });
       if (verifyProbe.ok) {
@@ -1033,7 +1291,7 @@ export async function runAutoBisect({
   // Layer 3 check: test clean baseline with ALL testable third-party plugins disabled
   const allTestableIds = testable.map((p) => p.id);
   if (allTestableIds.length > 0) {
-    const baselineProbe = await runner({
+    const baselineProbe = await stepRunner({
       yaml: setDisabledPluginsInYaml(yaml, allTestableIds),
       disabledIds: allTestableIds,
       enabledIds: active.filter((p) => p.protected).map((p) => p.id),
@@ -1087,7 +1345,7 @@ export async function runAutoBisect({
         const keepPrefix = remainingIds.slice(0, mid + 1);
         const disableList = [...confirmedIds, ...remainingIds.slice(mid + 1)];
         const stepNum = combinedHistory.length + 1;
-        const probe = await runner({
+        const probe = await stepRunner({
           yaml: setDisabledPluginsInYaml(yaml, disableList),
           disabledIds: disableList,
           enabledIds: [...active.filter((p) => p.protected).map((p) => p.id), ...keepPrefix],
@@ -1125,11 +1383,21 @@ export async function runAutoBisect({
 
       // Re-test with all confirmed culprits disabled; stop once startup passes
       const verifyStep = combinedHistory.length + 1;
-      const retest = await runner({
+      const retest = await stepRunner({
         yaml: setDisabledPluginsInYaml(yaml, confirmedIds),
         disabledIds: confirmedIds,
         enabledIds: active.filter((p) => !confirmedIds.includes(p.id)).map((p) => p.id),
         stepNumber: verifyStep,
+        multiVerify: true,
+      });
+      emitStep({
+        stepNumber: verifyStep,
+        maxSteps: verifyStep,
+        enabledCount: Math.max(0, active.length - confirmedIds.length),
+        disabledCount: confirmedIds.length,
+        ok: retest.ok,
+        reasons: retest.reasons || [],
+        summary: retest.summary || '',
         multiVerify: true,
       });
       combinedHistory.push({
@@ -1410,11 +1678,12 @@ export async function runGuardMode({
       const ui = await startRecoveryUiServer({
         lang,
         dshHome: target.dshHome,
+        profile: target.profile,
         sourceLabel: source.sourceLabel,
         usedBackup: source.usedBackup,
         errorExcerpt: errorLog || initialVerdict.summary || `Exit code ${initial.code}`,
         openBrowser,
-        onAutoBisect: async ({ onStep }) => {
+        onAutoBisect: async ({ onStep, onProgress }) => {
           if (!source.yaml && bundlePlugins.length === 0) {
             return { culprit: null };
           }
@@ -1424,6 +1693,7 @@ export async function runGuardMode({
             runner,
             errorLog,
             onStep,
+            onProgress,
           });
           if (result.outcome === 'baseline_failed') {
             return {
@@ -1819,8 +2089,12 @@ export async function openRecoveryPreviewDialog({
     errorExcerpt: sampleError,
     previewMode: true,
     openBrowser,
-    onAutoBisect: async ({ onStep }) => {
+    onAutoBisect: async ({ onStep, onProgress }) => {
       const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+      if (onProgress) {
+        onProgress({ running: true, stepNumber: 1, maxSteps: 1, enabledCount: 5, disabledCount: 1 });
+        await delay(120);
+      }
       onStep({
         stepNumber: 1,
         maxSteps: 1,
@@ -1890,7 +2164,7 @@ export async function openSetupUi({
     platform,
     openBrowser,
     cliPath: CLI_ENTRY_PATH,
-    version: '0.5.1',
+    version: '0.5.2-2',
     getDoctorSummary: () =>
       runDoctor({ dshHome: target.dshHome, profile: target.profile, lang: initialLang }),
     buildLauncherPreview: (opts) => buildGuardLauncherSpec(opts),
@@ -2216,6 +2490,7 @@ export async function runCrashRecoveryCycle({
   const ui = await startUiFn({
     lang: crashLang,
     dshHome: target.dshHome,
+    profile: target.profile,
     sourceLabel: source.sourceLabel,
     usedBackup: source.usedBackup,
     errorExcerpt:
@@ -2228,7 +2503,7 @@ export async function runCrashRecoveryCycle({
           ? '检测到配置在崩溃后被重置，已自动找到备份。'
           : '检测到应用意外停止。'),
     openBrowser,
-    onAutoBisect: async ({ onStep }) => {
+    onAutoBisect: async ({ onStep, onProgress }) => {
       const preflight = runPreflight(source.yaml || '', crashLogText, {
         extraPlugins: bundlePlugins,
       });
@@ -2253,6 +2528,7 @@ export async function runCrashRecoveryCycle({
           errorLog: crashLogText,
           bundlePlugins,
           onStep,
+          onProgress,
         });
         if (bisectRes.outcome === 'baseline_failed') {
           return {
@@ -2675,7 +2951,26 @@ export async function main(argv = process.argv.slice(2)) {
 
   if (opts.enableGuard || opts.disableGuard) {
     const nextEnabled = Boolean(opts.enableGuard);
-    const updated = setGuardEnabled(target.dshHome, nextEnabled, { profile: target.profile });
+    let updated = setGuardEnabled(target.dshHome, nextEnabled, { profile: target.profile });
+    if (nextEnabled) {
+      try {
+        const daemonInfo = spawnWatchdogDaemon({
+          dshHome: target.dshHome,
+          profile: target.profile,
+          lang: opts.lang || 'auto',
+        });
+        updated = {
+          ...updated,
+          daemonSpawned: Boolean(daemonInfo.spawned),
+          daemonReason: daemonInfo.reason || '',
+          daemonPid: daemonInfo.daemonPid || updated.daemonPid || null,
+        };
+      } catch (err) {
+        const daemonError = err?.message ? String(err.message) : 'daemon_spawn_failed';
+        recordWatchdogError(target.dshHome, daemonError);
+        updated = { ...updated, daemonSpawned: false, daemonError };
+      }
+    }
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(updated)}\n`);
     } else {
@@ -2699,6 +2994,22 @@ export async function main(argv = process.argv.slice(2)) {
       '';
     const initialLaunchCmd = explicitLaunchCmd || startupDetectedBinary || '';
     const initialLaunchTokens = initialLaunchCmd ? splitCommandString(initialLaunchCmd) : [];
+    let daemonRegistration = null;
+    if (opts.watchDaemon) {
+      daemonRegistration = registerWatchdogDaemon(target.dshHome, { profile: target.profile });
+      if (!daemonRegistration.registered) {
+        const skipResult = {
+          reason: daemonRegistration.reason || 'daemon_not_registered',
+          daemonPid: daemonRegistration.daemonPid || null,
+        };
+        if (opts.json) {
+          process.stdout.write(`${JSON.stringify(skipResult)}\n`);
+        } else {
+          process.stdout.write(`Guard daemon not started: ${skipResult.reason}\n`);
+        }
+        return 0;
+      }
+    }
     let activeUi = null;
     let outcome;
     try {
@@ -2732,6 +3043,10 @@ export async function main(argv = process.argv.slice(2)) {
     } catch (err) {
       recordWatchdogError(target.dshHome, `watch loop error: ${err?.message || String(err)}`);
       throw err;
+    } finally {
+      if (daemonRegistration?.registered) {
+        releaseWatchdogDaemon(target.dshHome, daemonRegistration.daemonPid || process.pid);
+      }
     }
 
     if (activeUi) {

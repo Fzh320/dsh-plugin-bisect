@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import zlib from 'node:zlib';
 import {
   getProcessStartTimeMs,
+  getRecoveryUiLockPath,
   isPidAlive,
   isSameProcess,
   resolveUserLanguage,
@@ -378,11 +379,13 @@ function buildElectronMainSource(spec) {
     '    minWidth: 420,',
     '    minHeight: 320,',
     '    frame: SPEC.frame === true,',
+    '    transparent: SPEC.frame !== true,',
+    '    hasShadow: false,',
     '    show: false,',
-    '    resizable: true,',
+    '    resizable: SPEC.frame === true,',
     '    maximizable: false,',
     '    fullscreenable: false,',
-    '    backgroundColor: "#ffffff",',
+    '    backgroundColor: SPEC.frame === true ? "#ffffff" : "#00000000",',
     '    title: "DeepSeek Harness",',
     '    icon: SPEC.icon,',
     '    webPreferences: {',
@@ -941,6 +944,18 @@ export function renderRecoveryDialogHtml({
       color: var(--ink-code);
     }
     .step-row:first-child { border-top: none; }
+    .run-progress {
+      margin-top: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 18px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+    .run-progress-item { display: inline-flex; align-items: baseline; gap: 6px; }
+    .run-progress-item strong { color: var(--ink); font-weight: 600; }
     .ok-text { color: var(--emerald); font-weight: 600; }
     .err-text { color: var(--crimson); font-weight: 600; }
     .diffbox {
@@ -1219,15 +1234,16 @@ export function renderRecoveryDialogHtml({
     }
     html.shell,
     html.shell body {
-      background: var(--surface);
+      background: transparent;
     }
     html.shell body {
       padding: 0;
     }
     html.shell .dialog {
-      border: 0;
-      border-radius: 0;
+      border: 1px solid var(--border);
+      border-radius: 14px;
       box-shadow: none;
+      overflow: hidden;
     }
     html.shell .card-header {
       -webkit-app-region: drag;
@@ -1296,6 +1312,8 @@ export function renderRecoveryDialogHtml({
       filterPlaceholder: '搜索插件名称或 ID…',
       filterFaultyOnly: '仅看出错插件',
       filterEmpty: '没有匹配的插件',
+      runDone: '已完成',
+      runRunning: '正在运行',
       mCulprit: '问题插件',
       mPreserved: '保持启用',
       restoredTitle: '已恢复最近备份',
@@ -1346,6 +1364,8 @@ export function renderRecoveryDialogHtml({
       filterPlaceholder: 'Search plugin…',
       filterFaultyOnly: 'Faulty only',
       filterEmpty: 'No matching plugins',
+      runDone: 'Done',
+      runRunning: 'Running',
       mCulprit: 'Faulty',
       mPreserved: 'Enabled',
       restoredTitle: 'Backup restored',
@@ -1363,7 +1383,7 @@ export function renderRecoveryDialogHtml({
     let draftPlugins = null;
     let closingByProgram = false;
     let filterQuery = '';
-    let showFaultyOnly = false;
+    let showFaultyOnly = true;
 
     function esc(s) {
       return String(s ?? '')
@@ -1469,6 +1489,26 @@ export function renderRecoveryDialogHtml({
       return '<div class="steps">' + rows + '</div>';
     }
 
+    function renderRunProgress() {
+      const steps = Array.isArray(state.steps) ? state.steps : [];
+      const done = steps.length;
+      const running = state.runningStep && Number.isFinite(Number(state.runningStep.stepNumber))
+        ? Number(state.runningStep.stepNumber)
+        : 0;
+      let total = Math.max(Number(state.totalSteps) || 0, Number(state.runningStep?.maxSteps) || 0, done);
+      for (const step of steps) {
+        total = Math.max(total, Number(step?.maxSteps) || 0, Number(step?.stepNumber) || 0);
+      }
+      if (running > 0) total = Math.max(total, running);
+      const parts = [
+        '<div class="run-progress-item"><strong>(' + esc(done) + '/' + esc(total) + ')</strong><span>' + esc(t.runDone) + '</span></div>',
+      ];
+      if (running > 0) {
+        parts.push('<div class="run-progress-item"><strong>(' + esc(running) + '/' + esc(total) + ')</strong><span>' + esc(t.runRunning) + '</span></div>');
+      }
+      return '<div class="run-progress">' + parts.join('') + '</div>';
+    }
+
     function renderMetricChips(ids) {
       const list = (Array.isArray(ids) ? ids : []).map((id) => String(id || '')).filter(Boolean);
       if (!list.length) return '<span class="metric-empty">-</span>';
@@ -1518,7 +1558,7 @@ export function renderRecoveryDialogHtml({
         const isLocked = Boolean(p.protected);
         const isRunning = isLocked || !p.disabled;
         const isCulprit = culpritSet.has(p.id);
-        if (showFaultyOnly && !isCulprit) continue;
+        if (showFaultyOnly && culpritSet.size > 0 && !isCulprit) continue;
         if (q) {
           const hay = (String(p.id || '') + ' ' + String(p.name || '')).toLowerCase();
           if (!hay.includes(q)) continue;
@@ -1604,6 +1644,7 @@ export function renderRecoveryDialogHtml({
         bodyHtml =
           '<h1>' + esc(t.runningTitle) + '</h1>' +
           '<p class="subhint">' + esc(t.runningHint) + '</p>' +
+          renderRunProgress() +
           renderSteps(state.steps);
         footerRight =
           '<button class="btn btn-primary" disabled>' + esc(t.runningTitle) + '</button>';
@@ -1646,9 +1687,9 @@ export function renderRecoveryDialogHtml({
         footerRight =
           '<button class="btn btn-secondary" id="btnCopy">' + esc(copied ? t.btnCopied : t.btnReport) + '</button>' +
           (hasChecklist
-            ? '<button class="btn ' + (state.selectionSaved ? 'btn-secondary' : 'btn-primary') + '" id="btnApply">' + esc(t.btnApply) + '</button>'
+            ? '<button class="btn btn-secondary" id="btnApply">' + esc(t.btnApply) + '</button>'
             : '') +
-          '<button class="btn ' + (hasChecklist && !state.selectionSaved ? 'btn-secondary' : 'btn-primary') + '" id="btnRelaunch">' + esc(t.btnRelaunch) + '</button>';
+          '<button class="btn btn-primary" id="btnRelaunch">' + esc(t.btnRelaunch) + '</button>';
       } else if (phase === 'partial') {
         iconKind = 'warn';
         const activeList = draftPlugins || state.plugins || [];
@@ -1821,7 +1862,7 @@ export function renderRecoveryDialogHtml({
         const enabledIds = list.filter((p) => p.protected || !p.disabled).map((p) => p.id);
         await post('/api/apply-selection', { disabledIds, enabledIds });
         if (state.selectionSaved && !state.applyError) {
-          await relaunchAndClose();
+          await exitAndClose();
           return;
         }
         if (Array.isArray(state.plugins) && state.plugins.length > 0) {
@@ -1984,6 +2025,7 @@ export async function startRecoveryUiServer({
   onRestore,
   openBrowser = true,
   previewMode = false,
+  profile = '',
 } = {}) {
   const token = crypto.randomBytes(16).toString('hex');
   const state = {
@@ -1992,6 +2034,8 @@ export async function startRecoveryUiServer({
     usedBackup,
     errorExcerpt: String(errorExcerpt || '').slice(0, 1200),
     steps: [],
+    runningStep: null,
+    totalSteps: 0,
     culprit: null,
     culprits: [],
     preservedCount: 0,
@@ -2009,6 +2053,8 @@ export async function startRecoveryUiServer({
   let actionSettled = false;
   let lastHeartbeatAt = Date.now();
   let forceClosePromise = null;
+  let instanceCloseStarted = false;
+  const instanceToken = crypto.randomBytes(16).toString('hex');
   const trackedAppWindows = [];
   const windowUserDataDir = path.join(
     os.tmpdir(),
@@ -2060,6 +2106,67 @@ export async function startRecoveryUiServer({
       resolve(payload);
     };
   });
+
+  const recoveryLockPath =
+    !previewMode && dshHome
+      ? getRecoveryUiLockPath(dshHome, profile || 'web')
+      : '';
+  const removeRecoveryLock = () => {
+    if (!recoveryLockPath) return;
+    try {
+      const raw = fs.readFileSync(recoveryLockPath, 'utf8');
+      const lock = JSON.parse(raw);
+      if (lock && lock.instanceToken === instanceToken) {
+        fs.unlinkSync(recoveryLockPath);
+      }
+    } catch {
+      // lock already gone or replaced by a newer recovery instance
+    }
+  };
+  const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const requestInstanceClose = (targetUrl, targetToken) =>
+    new Promise((resolve) => {
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+      try {
+        const target = new URL(targetUrl);
+        if (target.protocol !== 'http:' || target.hostname !== '127.0.0.1') {
+          done(false);
+          return;
+        }
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: Number(target.port),
+            path: '/api/instance-close',
+            method: 'POST',
+            headers: {
+              Host: '127.0.0.1:' + target.port,
+              'X-Bisect-Instance-Token': targetToken,
+              'Content-Length': '0',
+            },
+            timeout: 800,
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => done(res.statusCode >= 200 && res.statusCode < 300));
+            res.on('error', () => done(false));
+          },
+        );
+        req.on('timeout', () => {
+          req.destroy();
+          done(false);
+        });
+        req.on('error', () => done(false));
+        req.end();
+      } catch {
+        done(false);
+      }
+    });
 
   const readJsonBody = (req) =>
     new Promise((resolve, reject) => {
@@ -2197,6 +2304,31 @@ export async function startRecoveryUiServer({
       return;
     }
 
+    if (req.method === 'POST' && reqPath === '/api/instance-close') {
+      if (req.headers['x-bisect-instance-token'] !== instanceToken) {
+        sendJson(403, { error: 'invalid_instance_token' });
+        return;
+      }
+      if (!instanceCloseStarted) {
+        instanceCloseStarted = true;
+        resolveAction({ action: 'cancelled', state: { ...state } });
+        closeTrackedAppWindows();
+        removeRecoveryLock();
+        sendJson(200, { ok: true, closed: true });
+        const timer = setTimeout(() => {
+          try {
+            server.close();
+          } catch {
+            // ignore
+          }
+        }, 30);
+        if (typeof timer.unref === 'function') timer.unref();
+      } else {
+        sendJson(200, { ok: true, closed: true });
+      }
+      return;
+    }
+
     const reqToken = req.headers['x-bisect-token'];
     const isUserClose = req.method === 'POST' && reqPath === '/api/user-close';
     let userCloseBody = null;
@@ -2232,6 +2364,8 @@ export async function startRecoveryUiServer({
       }
       state.phase = 'running';
       state.steps = [];
+      state.runningStep = null;
+      state.totalSteps = 0;
       state.plugins = [];
       state.culprit = null;
       state.culprits = [];
@@ -2246,6 +2380,7 @@ export async function startRecoveryUiServer({
         .then(async () => {
           const outcome = await onAutoBisect({
             onStep(step) {
+              state.runningStep = null;
               state.steps.push({
                 stepNumber: step.stepNumber,
                 maxSteps: step.maxSteps,
@@ -2254,8 +2389,21 @@ export async function startRecoveryUiServer({
                 ok: step.ok,
                 reasons: (step.reasons || []).map((r) => (typeof r === 'string' ? r : r.kind)),
               });
+              state.totalSteps = Math.max(
+                Number(state.totalSteps) || 0,
+                Number(step.maxSteps) || 0,
+                Number(step.stepNumber) || 0,
+              );
+            },
+            onProgress(step) {
+              if (!step || !step.running) return;
+              const stepNumber = Number(step.stepNumber) || 0;
+              const maxSteps = Number(step.maxSteps) || 0;
+              state.runningStep = { stepNumber, maxSteps };
+              state.totalSteps = Math.max(Number(state.totalSteps) || 0, stepNumber, maxSteps);
             },
           });
+          state.runningStep = null;
           const culpritList = Array.isArray(outcome?.culprits) && outcome.culprits.length
             ? outcome.culprits
             : (outcome?.culprit ? [outcome.culprit] : []);
@@ -2305,6 +2453,7 @@ export async function startRecoveryUiServer({
             .replace(/\/Users\/[^/\s'"]+/g, '<HOME>')
             .replace(/\/home\/[^/\s'"]+/g, '<HOME>')
             .replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, '<REDACTED_KEY>');
+          state.runningStep = null;
           state.phase = 'unresolved';
           state.probeDiagnostics = msg.slice(0, 1200);
         });
@@ -2410,11 +2559,121 @@ export async function startRecoveryUiServer({
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   server.on('close', () => {
+    removeRecoveryLock();
     const timer = setTimeout(cleanupElectronAppDir, 1500);
     if (typeof timer.unref === 'function') timer.unref();
   });
   const addr = server.address();
   const url = `http://127.0.0.1:${addr.port}/`;
+  const acquireRecoveryLock = async () => {
+    if (!recoveryLockPath) return true;
+    try {
+      fs.mkdirSync(path.dirname(recoveryLockPath), { recursive: true });
+    } catch {
+      // parent dir creation is best effort; openSync below reports the real error
+    }
+    const deadline = Date.now() + 4500;
+    let notifiedPid = 0;
+    let notifiedUrl = '';
+    const ownStartedAt = getProcessStartTimeMs(process.pid, { platform: process.platform });
+    while (Date.now() < deadline) {
+      let fd = null;
+      try {
+        fd = fs.openSync(recoveryLockPath, 'wx');
+        const lock = {
+          pid: process.pid,
+          startedAt: Number.isFinite(ownStartedAt) ? ownStartedAt : null,
+          profile: profile || 'web',
+          url,
+          port: addr.port,
+          instanceToken,
+          createdAt: Date.now(),
+        };
+        fs.writeFileSync(fd, JSON.stringify(lock));
+        return true;
+      } catch (err) {
+        if (err?.code !== 'EEXIST') return false;
+      } finally {
+        if (fd !== null) {
+          try { fs.closeSync(fd); } catch {}
+        }
+      }
+      let raw = '';
+      let lock = null;
+      let stat = null;
+      try {
+        raw = fs.readFileSync(recoveryLockPath, 'utf8');
+        lock = JSON.parse(raw);
+      } catch {
+        lock = null;
+      }
+      try {
+        stat = fs.statSync(recoveryLockPath);
+      } catch {
+        await sleepMs(60);
+        continue;
+      }
+      if (!stat) {
+        await sleepMs(60);
+        continue;
+      }
+      const lockPid = Number(lock?.pid);
+      const lockStarted = Number(lock?.startedAt);
+      const holderValid = lock && Number.isInteger(lockPid) && lockPid > 0;
+      if (!holderValid) {
+        // Another instance may be between openSync('wx') and writeFileSync. Only
+        // clear a malformed lock after it has stayed malformed for a short while.
+        if (Date.now() - stat.mtimeMs < 1000) {
+          await sleepMs(50);
+          continue;
+        }
+        try {
+          if (fs.readFileSync(recoveryLockPath, 'utf8') === raw) {
+            fs.unlinkSync(recoveryLockPath);
+          }
+        } catch {
+          // retry
+        }
+        await sleepMs(60);
+        continue;
+      }
+      const holderAlive = Number.isFinite(lockStarted)
+        ? isSameProcess(lockPid, lockStarted)
+        : isPidAlive(lockPid);
+      if (!holderAlive) {
+        try {
+          if (fs.readFileSync(recoveryLockPath, 'utf8') === raw) {
+            fs.unlinkSync(recoveryLockPath);
+          }
+        } catch {
+          // retry
+        }
+        await sleepMs(60);
+        continue;
+      }
+      const targetUrl =
+        typeof lock?.url === 'string' && /^http:\/\/127\.0\.0\.1:\d+\/$/.test(lock.url)
+          ? lock.url
+          : '';
+      const targetToken =
+        typeof lock?.instanceToken === 'string' ? lock.instanceToken : '';
+      if (targetUrl && targetToken) {
+        const key = lockPid + '|' + targetUrl;
+        if (notifiedUrl !== key) {
+          notifiedPid = lockPid;
+          notifiedUrl = key;
+          await requestInstanceClose(targetUrl, targetToken);
+          await sleepMs(80);
+          continue;
+        }
+      }
+      await sleepMs(120);
+    }
+    return false;
+  };
+  if (!previewMode && dshHome) {
+    await acquireRecoveryLock();
+  }
   // Only one recovery window may exist for this server instance. The wake
   // monitor polls frequently, so also throttle failed/not-yet-heartbeating opens.
   const WINDOW_OPEN_MIN_INTERVAL_MS = 5000;
@@ -2433,6 +2692,7 @@ export async function startRecoveryUiServer({
       windowWidth: 600,
       windowHeight: 500,
       userDataDir: windowUserDataDir,
+      preferAppWindow: process.platform !== 'win32',
       onSpawnChild: (child) => {
         const pid = Number.isInteger(child?.pid) ? child.pid : 0;
         if (!pid) return;

@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import vm from 'node:vm';
 import {
+  CRASH_OBSERVATION_WINDOW_MS,
   HOST_HEALTHY_STABLE_MS,
   LAUNCHER_MARKER,
   ackFirstRunNotice,
@@ -45,6 +46,8 @@ import {
   readGuardConfig,
   recordWatchdogError,
   redactReportText,
+  registerWatchdogDaemon,
+  releaseWatchdogDaemon,
   removeGuardLauncher,
   renderRecoveryDialogHtml,
   renderSetupDialogHtml,
@@ -56,6 +59,7 @@ import {
   runWatchdogLoop,
   setDisabledPluginsInYaml,
   setGuardEnabled,
+  spawnWatchdogDaemon,
   spawnWatchdogSidecar,
   startHostHeartbeat,
   startRecoveryUiServer,
@@ -714,7 +718,7 @@ test('v0.3.1 fixes: /plugin entry, Windows .cmd quoting, bundle discovery, and p
   // 1. cordis.patch.yml uses root package specifier so DSH 0.2.2-rc.1 loads dsh.client / client.js
   const cordisYaml = fs.readFileSync(path.resolve(process.cwd(), 'cordis.patch.yml'), 'utf8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkgJson.version, '0.5.1');
+  assert.equal(pkgJson.version, '0.5.2-2');
   assert.match(cordisYaml, /name:\s*'dsh-plugin-bisect'/);
   assert.doesNotMatch(cordisYaml, /name:\s*'dsh-plugin-bisect\/plugin'/);
   assert.equal(pkgJson.exports['./plugin'], './src/plugin.mjs');
@@ -1216,7 +1220,9 @@ test('v0.5.0 unified scheme: watchdog, DSH bottom-left sidebar.footer.action slo
     assert.equal(consentJson.autoStart, false);
     assert.equal(consentJson.consentPending, false);
     assert.equal(consentJson.running, true);
-    assert.equal(spawnCalls.length, 1);
+    assert.equal(spawnCalls.length, 2);
+    assert.ok(spawnCalls[0].args.includes('--watch'));
+    assert.ok(spawnCalls[1].args.includes('--watch-daemon'));
 
     const ackRes = await routes.get('/api/dsh-bisect.ack-notice').fetch(
       new Request('http://127.0.0.1/api/dsh-bisect.ack-notice', { method: 'POST' }),
@@ -1242,13 +1248,16 @@ test('v0.5.0 unified scheme: watchdog, DSH bottom-left sidebar.footer.action slo
     const onJson = await toggledOn.json();
     assert.equal(onJson.enabled, true);
     assert.equal(onJson.running, true);
-    assert.equal(spawnCalls.length, 1);
+    assert.equal(spawnCalls.length, 2);
     assert.equal(spawnCalls[0].cmd, process.execPath);
     assert.ok(spawnCalls[0].args.includes('--watch'));
     assert.ok(spawnCalls[0].args.includes('98765'));
     assert.equal(spawnCalls[0].opts.detached, true);
     assert.equal(spawnCalls[0].opts.windowsHide, true);
     assert.equal(spawnCalls[0].opts.env.ELECTRON_RUN_AS_NODE, '1');
+    assert.ok(spawnCalls[1].args.includes('--watch-daemon'));
+    assert.equal(spawnCalls[1].opts.detached, true);
+    assert.equal(spawnCalls[1].opts.env.ELECTRON_RUN_AS_NODE, '1');
 
     // Deduplicates while same watchPid/targetPid is alive
     const dupSpawn = spawnWatchdogSidecar({
@@ -2322,8 +2331,11 @@ test('v0.4.5 real-crash fixes: multi-line host log hints, app.asar binary discov
         },
       );
       actions.toggleGuard(true);
-      assert.equal(spawnCalls.length, 1);
+      assert.equal(spawnCalls.length, 2);
+      assert.ok(spawnCalls[0].args.includes('--watch'));
       assert.equal(spawnCalls[0].args.includes('--launch-cmd'), false);
+      assert.ok(spawnCalls[1].args.includes('--watch-daemon'));
+      assert.equal(spawnCalls[1].args.includes('--launch-cmd'), false);
     } finally {
       if (prevLaunchEnv !== undefined) process.env.DSH_LAUNCH_CMD = prevLaunchEnv;
       process.chdir(prevCwd);
@@ -3221,6 +3233,49 @@ test('v0.4.9: cleanup stops only verified own processes and preserves user files
 
 
 
+test('v0.5.2-1: isolated probe cleanup unlinks junctions without deleting real data', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-safe-clean-'));
+  try {
+    const sourceHome = path.join(tmpRoot, 'source-home');
+    const sourcePlugins = path.join(sourceHome, 'plugins', 'victim-plugin');
+    const sourceProfileModules = path.join(
+      sourceHome,
+      'profiles',
+      'desktop',
+      'node_modules',
+      'victim-pkg',
+    );
+    fs.mkdirSync(sourcePlugins, { recursive: true });
+    fs.mkdirSync(sourceProfileModules, { recursive: true });
+    fs.writeFileSync(path.join(sourcePlugins, 'keep.js'), 'do not delete', 'utf8');
+    fs.writeFileSync(path.join(sourceProfileModules, 'index.js'), 'do not delete either', 'utf8');
+    fs.writeFileSync(
+      path.join(sourceHome, 'profiles', 'desktop', 'cordis.patch.yml'),
+      'plugins: []\n',
+      'utf8',
+    );
+
+    const iso = createIsolatedDshHome({
+      sourceDshHome: sourceHome,
+      profile: 'desktop',
+      yaml: '- id: demo\n',
+    });
+    const rootLink = path.join(iso.tempHome, 'plugins');
+    const profileLink = path.join(iso.tempHome, 'profiles', 'desktop', 'node_modules');
+    assert.ok(fs.lstatSync(rootLink).isSymbolicLink());
+    assert.ok(fs.lstatSync(profileLink).isSymbolicLink());
+    assert.equal(iso.cleanup(), true);
+    assert.equal(fs.existsSync(iso.tempHome), false);
+    assert.equal(fs.readFileSync(path.join(sourcePlugins, 'keep.js'), 'utf8'), 'do not delete');
+    assert.equal(
+      fs.readFileSync(path.join(sourceProfileModules, 'index.js'), 'utf8'),
+      'do not delete either',
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 test('v0.4.11: X-close of recovery window never auto-applies draft or loops relaunch', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bisect-userclose-'));
   try {
@@ -3356,6 +3411,83 @@ test('v0.4.11: native DSH error shell is closed only after command-line and iden
     assert.equal(closeNativeErrorShell({ ...base, isSameProcessFn: () => false, queryCommandLineFn: () => 'DeepSeek Harness.exe --user-data-dir=' + path.join(dshHome, 'electron-userdata') }), false);
     assert.equal(killed.length, 0);
   } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.2: resident daemon dedupe/registration and late crash-log observation window', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v052-'));
+  const dshHome = path.join(tmpRoot, 'home');
+  fs.mkdirSync(path.join(dshHome, 'profiles', 'web'), { recursive: true });
+  try {
+    assert.equal(CRASH_OBSERVATION_WINDOW_MS, 10000);
+    setGuardEnabled(dshHome, true, { profile: 'web' });
+    const calls = [];
+    const fakeSpawn = (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      return { pid: process.pid, unref() {}, on() {} };
+    };
+    const spawned = spawnWatchdogDaemon({
+      dshHome,
+      profile: 'web',
+      spawnFn: fakeSpawn,
+      isOwnWatchdogFn: () => true,
+    });
+    assert.equal(spawned.spawned, true);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].args.includes('--watch-daemon'));
+    assert.ok(calls[0].args.includes('--dsh-home'));
+    assert.equal(calls[0].opts.detached, true);
+    assert.equal(calls[0].opts.env.ELECTRON_RUN_AS_NODE, '1');
+
+    const duplicate = spawnWatchdogDaemon({
+      dshHome,
+      profile: 'web',
+      spawnFn: fakeSpawn,
+      isOwnWatchdogFn: () => true,
+    });
+    assert.equal(duplicate.spawned, false);
+    assert.equal(duplicate.reason, 'already_running');
+    assert.equal(calls.length, 1);
+
+    const conflict = registerWatchdogDaemon(dshHome, {
+      profile: 'web',
+      pid: 123456,
+      isOwnWatchdogFn: () => true,
+    });
+    assert.equal(conflict.registered, false);
+    assert.equal(conflict.reason, 'already_running');
+
+    releaseWatchdogDaemon(dshHome, process.pid);
+    assert.equal(readGuardConfig(dshHome).daemonPid, null);
+
+    // A crash log written a few seconds after the host exits is still detected
+    // inside the observation window instead of being missed as clean_exit.
+    const logsDir = path.join(dshHome, 'electron-userdata', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const lateLog = path.join(logsDir, 'crash-late-host.log');
+    setGuardEnabled(dshHome, true, { profile: 'web' });
+    let sleepCount = 0;
+    const crash = await runWatchdogLoop({
+      dshHome,
+      profile: 'web',
+      targetPid: 88888,
+      pollIntervalMs: 5,
+      cleanExitGraceMs: 30,
+      maxIterations: 4,
+      exitOnCrash: true,
+      isAlive: () => false,
+      sleep: async () => {
+        sleepCount += 1;
+        if (!fs.existsSync(lateLog)) {
+          fs.writeFileSync(lateLog, 'demo-crash-plugin: delayed crash log\n', 'utf8');
+        }
+      },
+    });
+    assert.ok(sleepCount >= 1);
+    assert.equal(crash.crashLogPath, lateLog);
+  } finally {
+    setGuardEnabled(dshHome, false, { profile: 'web' });
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

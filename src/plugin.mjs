@@ -27,6 +27,7 @@ import {
   readGuardConfig,
   recordWatchdogError,
   setGuardEnabled,
+  spawnWatchdogDaemon,
   spawnWatchdogSidecar,
   startHostHeartbeat,
   writeGuardConfig,
@@ -80,6 +81,24 @@ export function createPluginActions(config = {}) {
   };
   const targetPid = Number.isInteger(config.watchTargetPid) ? config.watchTargetPid : process.pid;
 
+  const spawnResidentDaemon = () => {
+    try {
+      const daemonInfo = spawnWatchdogDaemon({
+        dshHome: target.dshHome,
+        profile: target.profile,
+        lang: baseLauncherOptions.lang,
+        cliPath: baseLauncherOptions.cliPath,
+        launchCmd: watchdogLaunchCmd,
+        spawnFn: config.spawnFn,
+      });
+      return { daemonInfo, daemonError: '' };
+    } catch (err) {
+      const daemonError = err?.message ? String(err.message) : 'daemon_spawn_failed';
+      recordWatchdogError(target.dshHome, daemonError);
+      return { daemonInfo: null, daemonError };
+    }
+  };
+
   const actions = {
     getGuardState() {
       return getWatchdogStatus(target.dshHome);
@@ -123,6 +142,8 @@ export function createPluginActions(config = {}) {
       }
       let spawnInfo = null;
       let spawnError = '';
+      let daemonInfo = null;
+      let daemonError = '';
       if (enableGuard && outcome.outcome === 'accepted') {
         try {
           spawnInfo = spawnWatchdogSidecar({
@@ -138,14 +159,19 @@ export function createPluginActions(config = {}) {
           spawnError = err?.message ? String(err.message) : 'spawn_failed';
           recordWatchdogError(target.dshHome, spawnError);
         }
+        ({ daemonInfo, daemonError } = spawnResidentDaemon());
       }
+      const combinedSpawnError = [spawnError, daemonError].filter(Boolean).join('; ');
       return {
         ...getWatchdogStatus(target.dshHome),
         accepted,
         enableGuard,
         autoStart,
         ...(spawnInfo ? { spawned: Boolean(spawnInfo.spawned), spawnReason: spawnInfo.reason || '' } : {}),
-        ...(spawnError ? { spawnError } : {}),
+        ...(daemonInfo
+          ? { daemonSpawned: Boolean(daemonInfo.spawned), daemonSpawnReason: daemonInfo.reason || '' }
+          : {}),
+        ...(combinedSpawnError ? { spawnError: combinedSpawnError } : {}),
       };
     },
 
@@ -207,6 +233,8 @@ export function createPluginActions(config = {}) {
       const saved = setGuardEnabled(target.dshHome, nextEnabled, { profile: target.profile });
       let spawnInfo = null;
       let spawnError = '';
+      let daemonInfo = null;
+      let daemonError = '';
       if (nextEnabled) {
         try {
           spawnInfo = spawnWatchdogSidecar({
@@ -222,12 +250,17 @@ export function createPluginActions(config = {}) {
           spawnError = err?.message ? String(err.message) : 'spawn_failed';
           recordWatchdogError(target.dshHome, spawnError);
         }
+        ({ daemonInfo, daemonError } = spawnResidentDaemon());
       }
       const status = getWatchdogStatus(target.dshHome) || saved;
+      const combinedSpawnError = [spawnError, daemonError].filter(Boolean).join('; ');
       return {
         ...status,
         ...(spawnInfo ? { spawned: Boolean(spawnInfo.spawned), spawnReason: spawnInfo.reason || '' } : {}),
-        ...(spawnError ? { spawnError } : {}),
+        ...(daemonInfo
+          ? { daemonSpawned: Boolean(daemonInfo.spawned), daemonSpawnReason: daemonInfo.reason || '' }
+          : {}),
+        ...(combinedSpawnError ? { spawnError: combinedSpawnError } : {}),
       };
     },
 
@@ -242,17 +275,37 @@ export function createPluginActions(config = {}) {
     ensureWatchdogIfEnabled() {
       const cfg = readGuardConfig(target.dshHome);
       if (!cfg.enabled) {
-        return { spawned: false, reason: 'disabled' };
+        return { spawned: false, reason: 'disabled', daemonSpawned: false };
       }
-      return spawnWatchdogSidecar({
-        dshHome: target.dshHome,
-        profile: target.profile,
-        targetPid,
-        lang: baseLauncherOptions.lang,
-        cliPath: baseLauncherOptions.cliPath,
-        launchCmd: watchdogLaunchCmd,
-        spawnFn: config.spawnFn,
-      });
+      let sidecarInfo = null;
+      let spawnError = '';
+      try {
+        sidecarInfo = spawnWatchdogSidecar({
+          dshHome: target.dshHome,
+          profile: target.profile,
+          targetPid,
+          lang: baseLauncherOptions.lang,
+          cliPath: baseLauncherOptions.cliPath,
+          launchCmd: watchdogLaunchCmd,
+          spawnFn: config.spawnFn,
+        });
+      } catch (err) {
+        spawnError = err?.message ? String(err.message) : 'spawn_failed';
+        recordWatchdogError(target.dshHome, spawnError);
+      }
+      const { daemonInfo, daemonError } = spawnResidentDaemon();
+      const combinedSpawnError = [spawnError, daemonError].filter(Boolean).join('; ');
+      return {
+        ...(sidecarInfo || { spawned: false, reason: spawnError ? 'spawn_failed' : 'disabled' }),
+        ...(daemonInfo
+          ? {
+              daemonSpawned: Boolean(daemonInfo.spawned),
+              daemonPid: daemonInfo.daemonPid || null,
+              daemonSpawnReason: daemonInfo.reason || '',
+            }
+          : {}),
+        ...(combinedSpawnError ? { spawnError: combinedSpawnError } : {}),
+      };
     },
 
     getStatus() {

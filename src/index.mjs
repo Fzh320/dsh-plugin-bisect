@@ -61,6 +61,7 @@ export {
 } from './setup-ui.mjs';
 
 export {
+  CRASH_OBSERVATION_WINDOW_MS,
   HOST_HEALTHY_STABLE_MS,
   ackFirstRunNotice,
   appendWatchdogLog,
@@ -78,10 +79,13 @@ export {
   readGuardConfig,
   readHostHeartbeat,
   recordWatchdogError,
+  registerWatchdogDaemon,
+  releaseWatchdogDaemon,
   resolveCrashLogDirs,
   resolveUserLanguage,
   runWatchdogLoop,
   setGuardEnabled,
+  spawnWatchdogDaemon,
   spawnWatchdogSidecar,
   startHostHeartbeat,
   terminatePidCleanly,

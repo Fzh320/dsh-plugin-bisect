@@ -23,8 +23,10 @@ import {
   ackFirstRunNotice,
   normalizeLangPreference,
   readGuardConfig,
+  recordWatchdogError,
   resolveUserLanguage,
   setGuardEnabled,
+  spawnWatchdogDaemon,
   writeGuardConfig,
 } from './watchdog.mjs';
 import { runCleanup } from './cleanup.mjs';
@@ -169,6 +171,64 @@ export function renderSetupDialogHtml({
       font-weight: 600;
       color: var(--ink);
       letter-spacing: -0.01em;
+    }
+    .version {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+      -webkit-app-region: no-drag;
+    }
+    .win-controls {
+      display: none;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+      -webkit-app-region: no-drag;
+    }
+    html.shell .win-controls { display: flex; }
+    .win-btn {
+      width: 30px;
+      height: 28px;
+      border: 0;
+      padding: 0;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--ink-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .win-btn:hover { background: var(--hover); color: var(--ink); }
+    .win-btn.win-btn-close:hover { background: #dc2626; color: #ffffff; }
+    .win-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+    html.shell,
+    html.shell body { background: transparent; }
+    html.shell body { padding: 0; }
+    html.shell .panel {
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      box-shadow: none;
+      overflow: hidden;
+    }
+    html.shell .card-header {
+      -webkit-app-region: drag;
+      user-select: none;
+      padding-left: 16px;
+      padding-right: 8px;
+      min-height: 40px;
+    }
+    html.shell .card-brand { min-width: 0; pointer-events: none; }
+    html.shell .card-brand span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     .kicker {
       font-family: var(--mono);
@@ -395,8 +455,14 @@ export function renderSetupDialogHtml({
     const BOOT = ${bootstrap};
     let state = BOOT.initialState || {};
     const lang = BOOT.lang === 'en' ? 'en' : 'zh';
+    const SHELL = !!(window.bisectShell && window.bisectShell.isShell);
+    if (SHELL) {
+      try { document.documentElement.classList.add('shell'); } catch {}
+    }
     const zh = {
       title: '启动入口与守护配置',
+      winMinimize: '最小化',
+      winClose: '关闭窗口',
       sProfile: '配置集',
       sPlugins: '插件 / 备份',
       sLauncher: '入口状态',
@@ -422,6 +488,8 @@ export function renderSetupDialogHtml({
     };
     const en = {
       title: 'Guard Launcher Setup',
+      winMinimize: 'Minimize',
+      winClose: 'Close window',
       sProfile: 'Profile',
       sPlugins: 'Plugins / Backup',
       sLauncher: 'Launcher',
@@ -512,21 +580,55 @@ export function renderSetupDialogHtml({
         '</svg>';
     }
 
+    function bindShellControls() {
+      if (!SHELL) return;
+      const minBtn = document.getElementById('btnWinMin');
+      if (minBtn) minBtn.onclick = () => {
+        try {
+          if (window.bisectShell && typeof window.bisectShell.minimize === 'function') {
+            window.bisectShell.minimize();
+          }
+        } catch {}
+      };
+      const closeBtn = document.getElementById('btnWinClose');
+      if (closeBtn) closeBtn.onclick = async () => {
+        try {
+          await fetch('/api/close', { method: 'POST', headers: { 'X-Bisect-Token': BOOT.token } });
+        } catch {}
+        tryCloseWindow();
+      };
+    }
+
     function render() {
       const el = document.getElementById('app');
       const curLang = (state.lang || lang) === 'en' ? 'en' : 'zh';
       const t = curLang === 'en' ? en : zh;
       document.documentElement.lang = curLang === 'en' ? 'en' : 'zh-CN';
       document.title = t.title;
+      const winControlsHtml = SHELL
+        ? '<div class="win-controls">' +
+            '<button class="win-btn" id="btnWinMin" type="button" aria-label="' + esc(t.winMinimize) + '" title="' + esc(t.winMinimize) + '">' +
+              '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>' +
+            '</button>' +
+            '<button class="win-btn win-btn-close" id="btnWinClose" type="button" aria-label="' + esc(t.winClose) + '" title="' + esc(t.winClose) + '">' +
+              '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>' +
+            '</button>' +
+          '</div>'
+        : '';
       const cardHead =
         '<header class="card-header">' +
           '<div class="card-brand">' + shieldHeaderSvg() + '<span>' + esc(t.title) + '</span></div>' +
+          '<div class="header-right">' +
+            '<span class="version">v' + esc(state.version || '') + '</span>' +
+            winControlsHtml +
+          '</div>' +
         '</header>';
 
       if (closed) {
         el.innerHTML =
           cardHead +
           '<section class="body"><h1>' + esc(t.closedTitle) + '</h1><p class="subhint">' + esc(t.closedSub) + '</p></section>';
+        bindShellControls();
         return;
       }
 
@@ -541,17 +643,12 @@ export function renderSetupDialogHtml({
         '</button>'
       ).join('');
 
-      const statusText = launcher.exists
-        ? (launcher.managedByBisect ? t.installedOk : t.unmanagedFile)
-        : t.notInstalled;
-
       el.innerHTML =
         cardHead +
         '<section class="body">' +
           '<div class="summary">' +
             '<div><div class="stat-label">' + esc(t.sProfile) + '</div><div class="stat-val">' + esc(doctor.profile || 'web') + '</div></div>' +
             '<div><div class="stat-label">' + esc(t.sPlugins) + '</div><div class="stat-val">' + esc((doctor.activePluginCount ?? 0) + ' ' + t.pluginsUnit + ' / ' + (doctor.latestBackupName || t.noBackup)) + '</div></div>' +
-            '<div><div class="stat-label">' + esc(t.sLauncher) + '</div><div class="stat-val ' + (launcher.exists ? 'ok' : 'warn') + '">' + esc(statusText) + '</div></div>' +
           '</div>' +
           '<div class="form-grid">' +
             '<div class="row-between">' +
@@ -643,6 +740,7 @@ export function renderSetupDialogHtml({
         render();
         tryCloseWindow();
       };
+      bindShellControls();
     }
 
     function centerWindow() {
@@ -681,13 +779,50 @@ export async function startSetupUiServer({
   platform = process.platform,
   openBrowser = true,
   cliPath,
-  version = '0.5.1',
+  version = '0.5.2-2',
   getDoctorSummary,
   buildLauncherPreview = buildGuardLauncherSpec,
   onRestoreBackup,
   onOpenRecoveryPreview,
 } = {}) {
   const token = crypto.randomBytes(16).toString('hex');
+  const setupDataDir = path.join(
+    os.tmpdir(),
+    `dsh-bisect-${crypto.randomBytes(3).toString('hex')}`,
+  );
+  let setupDataDirCleaned = false;
+  let setupCleanupTimer = null;
+  const writeSetupOwnerLock = () => {
+    try {
+      fs.mkdirSync(setupDataDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(setupDataDir, '.bisect-owner.json'),
+        JSON.stringify({ pid: process.pid, startedAt: null, createdAt: Date.now() }),
+        'utf8',
+      );
+    } catch {
+      // best effort; a missing lock only makes cleanup more conservative
+    }
+  };
+  const cleanupSetupDataDir = () => {
+    if (setupDataDirCleaned) return;
+    try {
+      fs.rmSync(setupDataDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+      setupDataDirCleaned = true;
+    } catch (error) {
+      if (error?.code === 'ENOENT') setupDataDirCleaned = true;
+    }
+  };
+  const scheduleSetupDataCleanup = (delayMs = 1500) => {
+    if (setupDataDirCleaned || setupCleanupTimer) return;
+    setupCleanupTimer = setTimeout(() => {
+      setupCleanupTimer = null;
+      cleanupSetupDataDir();
+    }, delayMs);
+    if (typeof setupCleanupTimer.unref === 'function') setupCleanupTimer.unref();
+  };
+  writeSetupOwnerLock();
+  process.once('exit', cleanupSetupDataDir);
   const resolvedPlatform = normalizePlatform(platform);
   const candidates = detectDshLaunchCandidates({ platform: resolvedPlatform, dshHome });
   const initialCmd =
@@ -938,6 +1073,21 @@ export async function startSetupUiServer({
         } else {
           if (typeof body.enabled === 'boolean') {
             setGuardEnabled(dshHome, body.enabled, { profile: targetProfile });
+            if (body.enabled && !process.env.NODE_TEST_CONTEXT) {
+              try {
+                spawnWatchdogDaemon({
+                  dshHome,
+                  profile: targetProfile,
+                  lang: currentPrefs.langPreference === 'auto' ? 'auto' : activeLang,
+                  cliPath,
+                });
+              } catch (err) {
+                recordWatchdogError(
+                  dshHome,
+                  `daemon spawn failed: ${err?.message || String(err)}`,
+                );
+              }
+            }
           }
           if (typeof body.autoStart === 'boolean') {
             if (body.autoStart) {
@@ -1147,13 +1297,14 @@ export async function startSetupUiServer({
   const addr = server.address();
   const url = `http://127.0.0.1:${addr.port}/`;
 
+  server.on('close', () => scheduleSetupDataCleanup());
   const windowOptions = {
     preferElectronShell: true,
-    frame: true,
+    frame: false,
     toFront: true,
     windowWidth: 600,
     windowHeight: 500,
-    userDataDir: path.join(os.tmpdir(), 'dsh-bisect-setup-window'),
+    userDataDir: setupDataDir,
   };
   if (openBrowser) {
     openLocalUrl(url, windowOptions);
@@ -1166,6 +1317,7 @@ export async function startSetupUiServer({
     getState: computeState,
     waitForClose: () => actionPromise,
     focus: () => {
+      writeSetupOwnerLock();
       try { openLocalUrl(url, windowOptions); } catch {}
     },
     close: () =>

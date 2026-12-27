@@ -1,4 +1,4 @@
-# dsh-plugin-bisect (v0.5.1)
+# dsh-plugin-bisect (v0.5.2-2)
 
 > **Opt-in crash protection in DSH's bottom-left sidebar: after you explicitly enable it, the Guard replaces the native error dialog on crash, locates broken plugins automatically in isolation, keeps the recovery window open until DSH is healthy, and applies changes and restarts DSH with 1 click.**
 
@@ -11,12 +11,13 @@
 ### Scheme A (Recommended · Native Plugin)
 
 1. **Install as a DSH plugin (`dsh-plugin-bisect`)**:
-   - **No npm package is published yet** (the npm name returns 404). Install from the GitHub Release zip: download `dsh-plugin-bisect-v0.5.1.zip`, extract it, and place the extracted `dsh-plugin-bisect` folder under your active DSH profile's `node_modules/dsh-plugin-bisect` (or install it as a local plugin through DSH's plugin manager). Restart DSH and confirm `dsh-plugin-bisect` is enabled in the plugin manager.
+   - **No npm package is published yet** (the npm name returns 404). Install from the GitHub Release zip: download `dsh-plugin-bisect-v0.5.2-2.zip`, extract it, and place the extracted `dsh-plugin-bisect` folder under your active DSH profile's `node_modules/dsh-plugin-bisect` (or install it as a local plugin through DSH's plugin manager). Restart DSH and confirm `dsh-plugin-bisect` is enabled in the plugin manager.
    - Requires Node.js >= 18 and a recent DSH release whose Cordis server contract includes `inject = ['connection']` (the plugin was built and tested against DSH 0.2.x; other versions are untested).
    - On first run, shows an explicit consent dialog: **Enable Crash Guard** (preselected) and **Start with system login** (unchecked, depends on Guard). Clicking **Not now** stores a persisted refusal and keeps everything off. The footer switch can reopen the consent dialog while it is still pending.
    - Declares Cordis 4 server contract `inject = ['connection']`, serving `/api/dsh-bisect.status`, `/api/dsh-bisect.toggle`, `/api/dsh-bisect.consent`, `/api/dsh-bisect.ack-notice`, and `/api/dsh-bisect.open-setup`.
 2. **Persistent Watchdog, Host Heartbeat & Native Dialog Replacement**:
-   - Once opted in, spawns a persistent session watchdog (`--watch`) and optional OS-login daemon (`--watch-daemon`) with `ELECTRON_RUN_AS_NODE: '1'` and a multi-resolution high-DPI icon (`16/24/32/48/64/128/256`).
+   - Once opted in, immediately spawns both a persistent session watchdog (`--watch`) and a resident background daemon (`--watch-daemon`) with `ELECTRON_RUN_AS_NODE: '1'` and a multi-resolution high-DPI icon (`16/24/32/48/64/128/256`). The resident daemon keeps running after DSH exits (survives DSH restarts) and is stopped only when Guard is turned off or cleanup runs. OS login auto-start only controls whether the daemon is launched at login; it does not gate the current-session daemon.
+   - When the DSH host PID exits, the session watchdog keeps observing crash logs for a 10s window before classifying the exit as a clean exit, so Electron crash logs written a few seconds after exit are still caught.
    - The plugin writes a per-profile host heartbeat to `bisect-host-<profile>.json` (about every 1.2s; stale after 6s; marked exited on clean shutdown). Legacy `bisect-host.json` is still read as a fallback. The recovery window auto-closes only after the same profile has been continuously healthy for about 4s (or Guard is disabled).
    - On crash with a valid relaunch path, closes DSH's redundant native error popup, opens a centered `600×500` card dialog, wakes it if closed while still crashing, and auto-closes once DSH recovers.
 3. **Recovery Window Lifecycle & Safe Cleanup**:
@@ -87,7 +88,7 @@ node "<extracted-dir>/bin/dsh-plugin-bisect.mjs" --restore
 
 ## Cross-Platform Notes
 
-- **Windows**: fully implemented and manually exercised on v0.5.0 (`.cmd` auto-start, Startup folder, PowerShell process start-time/command-line checks, high-DPI app window); v0.5.1 changes are covered by the unit test suite and Windows CI, not by a fresh manual desktop run. `.cmd` shortcuts must use an absolute Node path.
+- **Windows**: fully implemented and manually exercised on v0.5.0 (`.cmd` auto-start, Startup folder, PowerShell process start-time/command-line checks, high-DPI app window); v0.5.1+ changes are covered by the unit test suite and Windows CI, not by a fresh manual desktop run. `.cmd` shortcuts must use an absolute Node path.
 - **macOS**: LaunchAgent `.plist`, `.command` launcher, and POSIX `ps` identity checks are implemented; recovery prefers an installed Chromium-based browser `--app` window and falls back to the default browser. Code paths are unit-tested with platform overrides but not yet verified on a real macOS machine.
 - **Linux**: `.desktop` auto-start, `ps` / `/proc` identity checks, and the same Chromium `--app` / fallback browser logic are implemented; unit tests and CI run on Ubuntu, but not yet verified on a real Linux desktop.
 - CI runs the unit tests on Ubuntu (Node 18/20/22) and Windows (Node 22).

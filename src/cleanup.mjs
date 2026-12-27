@@ -200,6 +200,12 @@ export function runCleanup({
       startedAt: cfg.watchStartedAt,
     });
   }
+  if (cfg.daemonPid && isPidAlive(cfg.daemonPid)) {
+    candidateWatchdogs.set(cfg.daemonPid, {
+      commandLine: getProcessCommandLine(cfg.daemonPid, { platform, spawnSyncFn }),
+      startedAt: cfg.daemonStartedAt,
+    });
+  }
   for (const proc of listProcesses({ platform, spawnSyncFn })) {
     if (
       !isOwnWatchdogCommandLine(proc.commandLine, {
@@ -338,6 +344,8 @@ export function runCleanup({
         targetPid: null,
         targetStartedAt: null,
         watchStartedAt: null,
+        daemonPid: null,
+        daemonStartedAt: null,
         firstRunNoticePending: false,
       });
     } catch {

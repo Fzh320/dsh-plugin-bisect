@@ -1,4 +1,4 @@
-# dsh-plugin-bisect (v0.5.1)
+# dsh-plugin-bisect (v0.5.2-2)
 
 > **显式同意后才开启的防崩溃守护：接管并关闭原生错误弹窗，在隔离环境中自动排查问题插件，恢复健康前保持恢复窗口可用，恢复后约 4 秒无异常自动关闭并一键应用并重启 DSH。**
 
@@ -11,12 +11,13 @@
 ### 方案 A（推荐 · 原生插件）
 
 1. **安装为 DSH 插件（`dsh-plugin-bisect`）**：
-   - **npm 包尚未发布**（在 npm 上返回 404）。请从 GitHub Release 下载 `dsh-plugin-bisect-v0.5.1.zip`，解压后把 `dsh-plugin-bisect` 文件夹放到当前 DSH profile 的 `node_modules/dsh-plugin-bisect`（或通过 DSH 插件管理器以本地插件方式安装），重启 DSH 并在插件管理里确认 `dsh-plugin-bisect` 已启用。
+   - **npm 包尚未发布**（在 npm 上返回 404）。请从 GitHub Release 下载 `dsh-plugin-bisect-v0.5.2-2.zip`，解压后把 `dsh-plugin-bisect` 文件夹放到当前 DSH profile 的 `node_modules/dsh-plugin-bisect`（或通过 DSH 插件管理器以本地插件方式安装），重启 DSH 并在插件管理里确认 `dsh-plugin-bisect` 已启用。
    - 需要 Node.js >= 18，以及 Cordis 服务端契约包含 `inject = ['connection']` 的较新 DSH 版本（插件基于 DSH 0.2.x 开发与测试，其他版本未验证）。
    - 首次加载弹出显式同意窗口：**开启防崩守护**（默认勾选）与 **随系统启动**（默认不勾，依赖守护）。选择 **暂不开启** 会记住拒绝并保持全部关闭；尚未表态前点击左下角开关或设置按钮会重新打开同意窗口。
    - 服务端遵循 Cordis 4 契约声明 `inject = ['connection']`，提供 `/api/dsh-bisect.status`、`/api/dsh-bisect.toggle`、`/api/dsh-bisect.consent`、`/api/dsh-bisect.ack-notice` 与 `/api/dsh-bisect.open-setup` 接口。
 2. **持久看门狗、主机心跳与原生报错接管**：
-   - 用户同意后才会拉起持久看门狗（`--watch`）及可选的系统登录自启守护（`--watch-daemon`），注入 `ELECTRON_RUN_AS_NODE=1` 并在窗口标题栏嵌入 `16/24/32/48/64/128/256` 多尺寸高清晰护盾图标。
+   - 用户同意或开启守护后立即拉起持久会话看门狗（`--watch`）和常驻后台守护（`--watch-daemon`），注入 `ELECTRON_RUN_AS_NODE=1` 并在窗口标题栏嵌入 `16/24/32/48/64/128/256` 多尺寸高清晰护盾图标。常驻守护在 DSH 关闭后仍然存活（跨 DSH 重启持续观察），只有关闭守护或执行清理时才停止；开机自启只控制登录后是否自动拉起，不再限制当前会话的常驻守护。
+   - DSH 主机进程退出后，会话看门狗会继续观察崩溃日志最多 10 秒，确认没有延迟写出的崩溃日志后才判为正常退出，避免 Electron 晚几秒写日志时漏报。
    - 插件按 profile 写入主机心跳 `bisect-host-<profile>.json`（约每 1.2 秒；超过 6 秒视为过期；正常退出写入退出标记），旧 `bisect-host.json` 仍作为兼容回退读取。恢复窗口只有在同一 profile 连续健康约 4 秒（或守护被关闭）后才自动关闭。
    - 检测到崩溃且存在有效重启路径时，自动温和关闭 DSH 原生红色报错弹窗，弹出屏幕居中 `600×500` 的卡片式恢复窗口；恢复尚未完成时窗口被误关会自动唤醒。
 3. **恢复窗口生命周期与安全清理**：
@@ -86,7 +87,7 @@ node "<解压目录>/bin/dsh-plugin-bisect.mjs" --restore
 
 ## 跨平台说明
 
-- **Windows**：完整实现并在 v0.5.0 做过真机验证（`.cmd` 自启、Startup 目录、PowerShell 进程启动时间/命令行校验、高 DPI 独立窗口）；v0.5.1 的改动由单元测试与 Windows CI 覆盖，未重新做真机桌面走查。`.cmd` 快捷方式里的 Node 需要写绝对路径。
+- **Windows**：完整实现并在 v0.5.0 做过真机验证（`.cmd` 自启、Startup 目录、PowerShell 进程启动时间/命令行校验、高 DPI 独立窗口）；v0.5.1+ 的改动由单元测试与 Windows CI 覆盖，未重新做真机桌面走查。`.cmd` 快捷方式里的 Node 需要写绝对路径。
 - **macOS**：已实现 LaunchAgent `.plist`、`.command` 启动器和 POSIX `ps` 身份校验；恢复窗口优先找已安装的 Chromium 系浏览器用 `--app`，否则回退默认浏览器。相关分支用平台参数覆盖做了单元测试，但尚未在真实 macOS 机器验证。
 - **Linux**：已实现 `.desktop` 自启、`ps` / `/proc` 身份校验及同样的 Chromium `--app` / 浏览器回退逻辑；单元测试与 CI 在 Ubuntu 上运行，但尚未在真实 Linux 桌面验证。
 - CI 在 Ubuntu（Node 18/20/22）与 Windows（Node 22）上运行单元测试。
@@ -113,7 +114,7 @@ node "<解压目录>/bin/dsh-plugin-bisect.mjs" --restore
 ## 安全与透明原则
 
 - **必须显式同意**：首次运行不会自动开启守护或开机自启；只有明确同意才启用，拒绝会被持久化记住。
-- 全程以纯 `.mjs` 脚本在本机 Node.js 运行时下运行（`process.execPath` + `windowsHide: true`），开机自启仅在用户启动目录（`Startup` / `LaunchAgents` / `~/.config/autostart`）写入带显式标记的可读脚本，可在终端运行 `npx dsh-plugin-bisect --cleanup` 清理。
+- 全程以纯 `.mjs` 脚本在本机 Node.js 运行时下运行（`process.execPath` + `windowsHide: true`），开机自启仅在用户启动目录（`Startup` / `LaunchAgents` / `~/.config/autostart`）写入带显式标记的可读脚本，可在终端运行 `node "<解压目录>/bin/dsh-plugin-bisect.mjs" --cleanup` 清理。
 - 进程控制前先校验命令行/标记与 PID 启动时间，避免误杀其他进程或用户浏览器；身份无法核对或停止失败时跳过并记录。
 - 恢复配置写入前重新解析 YAML 校验，使用临时文件 + fsync + 重试 rename 原子替换，绝不为覆盖旧文件先删除旧备份。
 - 本地 HTTP 服务校验 Host 仅允许 loopback，拒绝超限或非法 JSON 请求体（413/400），动作接口要求每次启动随机生成的 token。
